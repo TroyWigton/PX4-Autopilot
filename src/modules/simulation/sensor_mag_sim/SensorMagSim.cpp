@@ -38,6 +38,8 @@
 
 using namespace matrix;
 
+ModuleBase::Descriptor SensorMagSim::desc{task_spawn, custom_command, print_usage};
+
 SensorMagSim::SensorMagSim() :
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::hp_default)
@@ -56,42 +58,21 @@ bool SensorMagSim::init()
 	return true;
 }
 
-float SensorMagSim::generate_wgn()
+void SensorMagSim::updateFailureConfig()
 {
-	// generate white Gaussian noise sample with std=1
+	_failure_config.update();
 
-	// algorithm 1:
-	// float temp=((float)(rand()+1))/(((float)RAND_MAX+1.0f));
-	// return sqrtf(-2.0f*logf(temp))*cosf(2.0f*M_PI_F*rand()/RAND_MAX);
-	// algorithm 2: from BlockRandGauss.hpp
-	static float V1, V2, S;
-	static bool phase = true;
-	float X;
+	const failure_injection::Mode mode = _failure_config.mode(failure_injection_s::FAILURE_UNIT_SENSOR_MAG, 1);
 
-	if (phase) {
-		do {
-			float U1 = (float)rand() / (float)RAND_MAX;
-			float U2 = (float)rand() / (float)RAND_MAX;
-			V1 = 2.0f * U1 - 1.0f;
-			V2 = 2.0f * U2 - 1.0f;
-			S = V1 * V1 + V2 * V2;
-		} while (S >= 1.0f || fabsf(S) < 1e-8f);
-
-		X = V1 * float(sqrtf(-2.0f * float(logf(S)) / S));
-
-	} else {
-		X = V2 * float(sqrtf(-2.0f * float(logf(S)) / S));
-	}
-
-	phase = !phase;
-	return X;
+	_mag_blocked = (mode == failure_injection::Mode::Off);
+	_mag_stuck = (mode == failure_injection::Mode::Stuck);
 }
 
 void SensorMagSim::Run()
 {
 	if (should_exit()) {
 		ScheduleClear();
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -106,6 +87,13 @@ void SensorMagSim::Run()
 		updateParams();
 	}
 
+	updateFailureConfig();
+
+	if (_mag_blocked) {
+		perf_end(_loop_perf);
+		return;
+	}
+
 	if (_vehicle_global_position_sub.updated()) {
 		vehicle_global_position_s gpos;
 
@@ -113,11 +101,11 @@ void SensorMagSim::Run()
 			if (gpos.eph < 1000) {
 
 				// magnetic field data returned by the geo library using the current GPS position
-				const float mag_declination_gps = get_mag_declination_radians(gpos.lat, gpos.lon);
-				const float mag_inclination_gps = get_mag_inclination_radians(gpos.lat, gpos.lon);
-				const float mag_strength_gps = get_mag_strength_gauss(gpos.lat, gpos.lon);
+				const float declination_rad = math::radians(get_mag_declination_degrees(gpos.lat, gpos.lon));
+				const float inclination_rad = math::radians(get_mag_inclination_degrees(gpos.lat, gpos.lon));
+				const float field_strength_gauss = get_mag_strength_gauss(gpos.lat, gpos.lon);
 
-				_mag_earth_pred = Dcmf(Eulerf(0, -mag_inclination_gps, mag_declination_gps)) * Vector3f(mag_strength_gps, 0, 0);
+				_mag_earth_pred = Dcmf(Eulerf(0, -inclination_rad, declination_rad)) * Vector3f(field_strength_gauss, 0, 0);
 
 				_mag_earth_available = true;
 			}
@@ -130,12 +118,24 @@ void SensorMagSim::Run()
 		if (_vehicle_attitude_sub.update(&attitude)) {
 			Vector3f expected_field = Dcmf{Quatf{attitude.q}} .transpose() * _mag_earth_pred;
 
-			expected_field += noiseGauss3f(0.02f, 0.02f, 0.03f);
+			expected_field += math::noiseGauss3f(0.02f, 0.02f, 0.03f);
+			expected_field += Vector3f(_param_sim_mag_offset_x.get(),
+						   _param_sim_mag_offset_y.get(),
+						   _param_sim_mag_offset_z.get());
+
+			if (_mag_stuck && _last_field_valid) {
+				// Replay the last field seen before the failure was injected
+				expected_field = _last_field;
+
+			} else {
+				_last_field = expected_field;
+				_last_field_valid = true;
+			}
 
 			_px4_mag.update(attitude.timestamp,
-					expected_field(0) + _sim_mag_offset_x.get(),
-					expected_field(1) + _sim_mag_offset_y.get(),
-					expected_field(2) + _sim_mag_offset_z.get());
+					expected_field(0),
+					expected_field(1),
+					expected_field(2));
 		}
 	}
 
@@ -147,8 +147,8 @@ int SensorMagSim::task_spawn(int argc, char *argv[])
 	SensorMagSim *instance = new SensorMagSim();
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init()) {
 			return PX4_OK;
@@ -159,8 +159,8 @@ int SensorMagSim::task_spawn(int argc, char *argv[])
 	}
 
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
@@ -192,5 +192,5 @@ int SensorMagSim::print_usage(const char *reason)
 
 extern "C" __EXPORT int sensor_mag_sim_main(int argc, char *argv[])
 {
-	return SensorMagSim::main(argc, argv);
+	return ModuleBase::main(SensorMagSim::desc, argc, argv);
 }

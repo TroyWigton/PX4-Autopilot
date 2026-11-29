@@ -262,11 +262,11 @@ public:
 	/**
 	 * @param jerk maximum jerk for generated trajectory
 	 */
-	inline void setMaxJerk(const Vector3f &jerk)
+	inline void setMaxJerk(const float jerk)
 	{
-		_trajectory[0].setMaxJerk(jerk(0));
-		_trajectory[1].setMaxJerk(jerk(1));
-		_trajectory[2].setMaxJerk(jerk(2));
+		_trajectory[0].setMaxJerk(jerk);
+		_trajectory[1].setMaxJerk(jerk);
+		_trajectory[2].setMaxJerk(jerk);
 	}
 
 	/**
@@ -329,6 +329,17 @@ public:
 	inline void setMaxAllowedHorizontalError(float error)
 	{
 		_max_allowed_horizontal_error = error;
+	}
+
+	/**
+	 * @param error Maximum vertical error allowed by the trajectory generator. Set to param MPC_Z_ERR_MAX.
+	 * Zero disables vertical time-stretch — trajectory integration is only slowed by horizontal lag.
+	 * A finite value (param default is 1 m) makes the smoother slow down when the virtual trajectory leads
+	 * the drone in Z, preventing a noisy altitude reference from walking the commanded z away from the drone.
+	 */
+	inline void setMaxAllowedVerticalError(float error)
+	{
+		_max_allowed_vertical_error = error;
 	}
 
 	/**
@@ -412,6 +423,7 @@ public:
 private:
 	/* params, only modified from external */
 	float _max_allowed_horizontal_error{0.f};
+	float _max_allowed_vertical_error{0.f};
 	float _vertical_acceptance_radius{0.f};
 	float _cruise_speed{0.f};
 	float _horizontal_trajectory_gain{0.f};

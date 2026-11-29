@@ -69,9 +69,11 @@ static constexpr int8_t GRIPPER_ACTION_NONE = -1;
  *
  * This module communicates with the Navigator which handles publishing such vehicle commands.
  */
-class PayloadDeliverer : public ModuleBase<PayloadDeliverer>, public ModuleParams, public px4::ScheduledWorkItem
+class PayloadDeliverer : public ModuleBase, public ModuleParams, public px4::ScheduledWorkItem
 {
 public:
+	static Descriptor desc;
+
 	PayloadDeliverer();
 
 	/** @see ModuleBase **/
@@ -104,7 +106,7 @@ private:
 	/**
 	 * @brief Initialize or deinitialize gripper instance based on parameter settings
 	 *
-	 * Depending on `PD_GRIPPER_EN` and the state of `_gripper` instance, this function will
+	 * Depending on the state of `_gripper` instance, this function will
 	 * either try to initialize or de-initialize the gripper appropriately.
 	 */
 	void configure_gripper();
@@ -129,7 +131,7 @@ private:
 	/**
 	 * @brief Send DO_GRIPPER vehicle command with specified gripper action
 	 *
-	 * @param gripper_command GRIPPER_ACTION_GRAB or GRIPPER_ACTION_RELEASE
+	 * @param gripper_action GRIPPER_ACTION_GRAB or GRIPPER_ACTION_RELEASE
 	 */
 	bool send_gripper_vehicle_command(const int32_t gripper_action);
 
@@ -138,7 +140,7 @@ private:
 	 *
 	 * For the case of VEHICLE_CMD_RESULT_IN_PROGRESS, progress percentage parameter will be filled out
 	 */
-	bool send_gripper_vehicle_command_ack(const hrt_abstime now, const uint8_t command_result, const uint8_t target_system,
+	bool send_gripper_vehicle_command_ack(const hrt_abstime now, const uint8_t command_result, const uint32_t target_system,
 					      const uint8_t target_component);
 
 	Gripper _gripper;
@@ -146,7 +148,7 @@ private:
 	// Cached values of the currently running vehicle command for the gripper action
 	// used for conflicting vehicle commands & successful vehicle command acknowledgements
 	int8_t _cur_vcmd_gripper_action{GRIPPER_ACTION_NONE};
-	uint8_t _cur_vcmd_target_system{0};
+	uint32_t _cur_vcmd_target_system{0};
 	uint8_t _cur_vcmd_target_component{0};
 
 	// Subscription
@@ -158,8 +160,7 @@ private:
 	uORB::Publication<vehicle_command_s> _vehicle_command_pub{ORB_ID(vehicle_command)};
 
 	DEFINE_PARAMETERS(
-		(ParamFloat<px4::params::PD_GRIPPER_TO>)	_param_gripper_timeout_s,
-		(ParamInt<px4::params::PD_GRIPPER_TYPE>)	_param_gripper_type,
-		(ParamBool<px4::params::PD_GRIPPER_EN>)		_param_gripper_enable
+		(ParamFloat<px4::params::PD_GRIPPER_TO>)	_param_pd_gripper_to,
+		(ParamInt<px4::params::PD_GRIPPER_TYPE>)	_param_pd_gripper_type
 	)
 };

@@ -55,11 +55,13 @@
 
 #include <string.h>
 
-class ToneAlarm : public ModuleBase<ToneAlarm>, public px4::ScheduledWorkItem
+class ToneAlarm : public ModuleBase, public px4::ScheduledWorkItem
 {
 public:
 	ToneAlarm();
 	~ToneAlarm() override;
+
+	static Descriptor desc;
 
 	/** @see ModuleBase */
 	static int task_spawn(int argc, char *argv[]);
@@ -69,6 +71,9 @@ public:
 
 	/** @see ModuleBase */
 	static int print_usage(const char *reason = nullptr);
+
+	/** @see ModuleBase */
+	void request_stop() override;
 
 private:
 	static void InterruptStopNote(void *arg);

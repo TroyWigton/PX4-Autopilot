@@ -67,8 +67,15 @@ endif()
 
 set(nuttx_libs)
 set(SCRIPT_PREFIX)
-if("${PX4_BOARD_LABEL}" STREQUAL "bootloader")
-	set(SCRIPT_PREFIX ${PX4_BOARD_LABEL}_)
+# Match "bootloader" and any "bootloader_<variant>" label (e.g.
+# "bootloader_secureboot") so a board can ship a bootloader variant
+# with extra Kconfig (crypto, keystore, etc.) without duplicating
+# the bootloader build wiring.
+if("${PX4_BOARD_LABEL}" MATCHES "^bootloader")
+	# All bootloader variants share the same linker script
+	# (bootloader_script.ld); the label suffix only changes which
+	# Kconfig and which Tools/test_keys/*.pub are baked in.
+	set(SCRIPT_PREFIX bootloader_)
 	add_subdirectory(src/bootloader)
 	list(APPEND nuttx_libs
 		bootloader
@@ -136,7 +143,7 @@ file(RELATIVE_PATH PX4_BINARY_DIR_REL ${CMAKE_CURRENT_BINARY_DIR} ${PX4_BINARY_D
 # because even relative linker script paths are different for linux, mac and windows
 CYGPATH(NUTTX_CONFIG_DIR NUTTX_CONFIG_DIR_CYG)
 
-if((DEFINED ENV{SIGNING_TOOL}) AND (NOT NUTTX_DIR MATCHES "external"))
+if((DEFINED ENV{SIGNING_TOOL}) AND (NOT PX4_NUTTX_TREE_DIR))
 	set(PX4_BINARY_OUTPUT ${PX4_BINARY_DIR}/${PX4_CONFIG}_unsigned.bin)
 
 	add_custom_command(OUTPUT ${PX4_BINARY_DIR_REL}/${PX4_CONFIG}.bin
@@ -146,6 +153,35 @@ if((DEFINED ENV{SIGNING_TOOL}) AND (NOT NUTTX_DIR MATCHES "external"))
 	)
 else()
 	set(PX4_BINARY_OUTPUT ${PX4_BINARY_DIR_REL}/${PX4_CONFIG}.bin)
+endif()
+
+if(CONFIG_BOARD_MCUBOOT_IMGTOOL_ARGS)
+	# Build ${PX4_CONFIG}.signed.bin next to the plain .bin: the image with
+	# the MCUboot header and TLV trailer the on-target bootloader accepts.
+	execute_process(COMMAND ${PYTHON_EXECUTABLE} -c "import imgtool"
+		RESULT_VARIABLE _imgtool_missing OUTPUT_QUIET ERROR_QUIET)
+	if(_imgtool_missing)
+		message(WARNING "imgtool is not installed, ${PX4_CONFIG}.signed.bin will not be built "
+			"(pip3 install imgtool, or re-run Tools/setup/ubuntu.sh)")
+	else()
+		set(_mcuboot_bin ${PX4_BINARY_DIR}/${PX4_CONFIG}.signed.bin)
+		separate_arguments(_imgtool_args NATIVE_COMMAND "${CONFIG_BOARD_MCUBOOT_IMGTOOL_ARGS}")
+		# The signing key stays out of the board file: BOARD_MCUBOOT_KEY in the
+		# environment at configure time adds it, relative to the repo root.
+		if(DEFINED ENV{BOARD_MCUBOOT_KEY})
+			list(APPEND _imgtool_args --key $ENV{BOARD_MCUBOOT_KEY})
+		endif()
+		add_custom_command(OUTPUT ${_mcuboot_bin}
+			COMMAND ${PYTHON_EXECUTABLE} -m imgtool.main sign
+				--version ${PX4_VERSION_MAJOR}.${PX4_VERSION_MINOR}.${PX4_VERSION_PATCH}
+				${_imgtool_args}
+				${PX4_BINARY_DIR}/${PX4_CONFIG}.bin ${_mcuboot_bin}
+			DEPENDS ${PX4_BINARY_DIR}/${PX4_CONFIG}.bin
+			COMMENT "Creating ${PX4_CONFIG}.signed.bin for MCUboot"
+			WORKING_DIRECTORY ${PX4_SOURCE_DIR}
+		)
+		add_custom_target(px4_mcuboot_image ALL DEPENDS ${_mcuboot_bin})
+	endif()
 endif()
 
 if (NOT CONFIG_BUILD_FLAT)
@@ -242,6 +278,105 @@ if (NOT CONFIG_BUILD_FLAT)
 
 else()
 
+if(CONFIG_ARCH_CHIP_ESP32)
+
+	set(PX4_STARTUP_DIR ${NUTTX_DIR}/arch/xtensa/src)
+	set(WIRELESS_LIB ${PX4_STARTUP_DIR}/esp32/esp-wireless-drivers-3rdparty/libs/esp32/)
+
+	set(NUTTX_STARTUP_OBJS
+	${PX4_STARTUP_DIR}/xtensa_vectors.o
+	${PX4_STARTUP_DIR}/xtensa_window_vector.o
+	${PX4_STARTUP_DIR}/xtensa_windowspill.o
+	${PX4_STARTUP_DIR}/xtensa_int_handlers.o
+	${PX4_STARTUP_DIR}/xtensa_user_handler.o
+	${PX4_STARTUP_DIR}/xtensa_initialize.o
+	${PX4_STARTUP_DIR}/xtensa_initialstate.o
+	${PX4_STARTUP_DIR}/esp32_start.o
+	${PX4_STARTUP_DIR}/esp32_wdt.o
+	)
+
+	set(NUTTX_NETWORK_LIB
+	libbtdm_app.a
+	libcoexist.a
+	libcore.a
+	libespnow.a
+	libnet80211.a
+	libphy.a
+	libpp.a
+	librtc.a
+	libsmartconfig.a
+	libwapi.a
+	libwpa_supplicant.a
+	)
+	execute_process(COMMAND touch ${NUTTX_STARTUP_OBJS}
+	WORKING_DIRECTORY ${PX4_SOURCE_DIR})
+	set_source_files_properties(
+		${NUTTX_STARTUP_OBJS}
+		PROPERTIES
+		EXTERNAL_OBJECT true
+		GENERATED true)
+
+	target_link_libraries(nuttx_c INTERFACE nuttx_sched) # nxsched_get_streams
+
+	target_link_libraries(nuttx_arch
+			INTERFACE
+			drivers_board
+			arch_hrt
+			arch_board_reset
+			-L${WIRELESS_LIB}
+			-Wl,--start-group
+			${NUTTX_NETWORK_LIB}
+			-Wl,--end-group
+	)
+
+	target_link_libraries(nuttx_c INTERFACE nuttx_drivers)
+	target_link_libraries(nuttx_drivers INTERFACE nuttx_c nuttx_fs)
+	target_link_libraries(nuttx_xx INTERFACE nuttx_c)
+	target_link_libraries(nuttx_fs INTERFACE nuttx_c nuttx_net)
+	target_link_libraries(nuttx_net INTERFACE nuttx_mm)
+	target_link_libraries(px4 PRIVATE
+		-nostartfiles
+		-nodefaultlibs
+		-nostdlib
+		-nostdinc++
+		-mlongcalls
+		-fno-exceptions
+		-fno-rtti
+		-Wl,--cref
+		-L${WIRELESS_LIB}
+
+		-Wl,-T${NUTTX_CONFIG_DIR_CYG}/scripts/${SCRIPT_PREFIX}esp32_out.ld
+		-T${NUTTX_CONFIG_DIR_CYG}/scripts/${SCRIPT_PREFIX}esp32.ld
+		-T${NUTTX_CONFIG_DIR_CYG}/scripts/${SCRIPT_PREFIX}esp32_rom.ld
+		-Wl,-Map=${PX4_CONFIG}.map
+		-Wl,--gc-sections
+
+		-Wl,--start-group
+			${nuttx_libs}
+			${NUTTX_STARTUP_OBJS}
+			${NUTTX_NETWORK_LIB}
+		-Wl,--end-group
+
+		m
+		gcc
+		)
+
+		if(NOT USE_LD_GOLD)
+			target_link_libraries(px4 PRIVATE -Wl,--print-memory-usage)
+		endif()
+
+		target_link_libraries(px4 PRIVATE ${module_libraries})
+		if(config_romfs_root)
+			add_subdirectory(${PX4_SOURCE_DIR}/ROMFS ${PX4_BINARY_DIR}/ROMFS)
+			target_link_libraries(px4 PRIVATE romfs)
+		endif()
+		add_custom_command(OUTPUT ${PX4_BINARY_OUTPUT}
+			COMMAND esptool --chip esp32 elf2image -o ${PX4_BINARY_OUTPUT} ${PX4_BINARY_DIR_REL}/${FW_NAME}
+			COMMAND du ${PX4_BINARY_OUTPUT} -h
+			DEPENDS px4
+		)
+else()
+
 	target_link_libraries(nuttx_c INTERFACE nuttx_sched) # nxsched_get_streams
 
 	target_link_libraries(nuttx_arch
@@ -252,9 +387,20 @@ else()
 	)
 
 	target_link_libraries(nuttx_c INTERFACE nuttx_drivers)
-	target_link_libraries(nuttx_drivers INTERFACE nuttx_c)
+	target_link_libraries(nuttx_drivers INTERFACE nuttx_c nuttx_fs nuttx_mm)
+	if(CONFIG_OPENAMP)
+		target_link_libraries(nuttx_drivers INTERFACE nuttx_openamp)
+		target_link_libraries(nuttx_openamp INTERFACE nuttx_drivers)
+	endif()
 	target_link_libraries(nuttx_xx INTERFACE nuttx_c)
-	target_link_libraries(nuttx_fs INTERFACE nuttx_c)
+	target_link_libraries(nuttx_fs INTERFACE nuttx_c nuttx_mm)
+
+	# RISC-V chips build their startup code as a head object next to libarch,
+	# not into it (see platforms/nuttx/NuttX/CMakeLists.txt).
+	set(NUTTX_HEAD_OBJS)
+	if(CONFIG_ARCH_RISCV)
+		set(NUTTX_HEAD_OBJS ${NUTTX_DIR}/arch/risc-v/src/${CONFIG_ARCH_CHIP}_head.o)
+	endif()
 
 	target_link_libraries(px4 PRIVATE
 
@@ -266,12 +412,13 @@ else()
 		-fno-exceptions
 		-fno-rtti
 		-Wl,--script=${NUTTX_CONFIG_DIR_CYG}/scripts/${SCRIPT_PREFIX}script.ld
-		-L${NUTTX_CONFIG_DIR_CYG}/scripts/${SCRIPT_PREFIX}
+		-L${NUTTX_CONFIG_DIR_CYG}/scripts
 		-Wl,-Map=${PX4_CONFIG}.map
 		-Wl,--warn-common
 		-Wl,--gc-sections
 
 		-Wl,--start-group
+			${NUTTX_HEAD_OBJS}
 			${nuttx_libs}
 		-Wl,--end-group
 
@@ -294,13 +441,99 @@ else()
 		COMMAND ${CMAKE_OBJCOPY} -O binary ${PX4_BINARY_DIR_REL}/${FW_NAME} ${PX4_BINARY_OUTPUT}
 		DEPENDS px4
 	)
+endif()
+
+endif()
+
+# create .hex if configured in NuttX
+if (CONFIG_INTELHEX_BINARY)
+
+	string(REPLACE ".elf" ".hex" hex_package ${PX4_BINARY_DIR}/${FW_NAME})
+
+	add_custom_command(
+		OUTPUT ${hex_package}
+		COMMAND
+			${CMAKE_OBJCOPY} -O ihex
+			${PX4_BINARY_DIR}/${PX4_CONFIG}.elf
+			${hex_package}
+		DEPENDS
+			${PX4_BINARY_DIR}/${PX4_CONFIG}.bin
+			airframes_xml
+			parameters_xml
+		COMMENT "Creating ${hex_package}"
+		WORKING_DIRECTORY ${PX4_BINARY_DIR}
+		)
+
+	add_custom_target(px4_hex ALL DEPENDS ${hex_package})
 
 endif()
 
 # create .px4 with parameter and airframe metadata
-if (TARGET parameters_xml AND TARGET airframes_xml)
+if (TARGET parameters_xml AND TARGET airframes_xml AND EXISTS ${PX4_SOURCE_DIR}/boards/${PX4_BOARD_VENDOR}/${PX4_BOARD_MODEL}/firmware.prototype)
 
 	string(REPLACE ".elf" ".px4" fw_package ${PX4_BINARY_DIR}/${FW_NAME})
+
+	# Secure-boot variants sign the .bin with sign_firmware.py before
+	# wrapping it in the .px4 envelope, and tag the envelope so the
+	# uploader runs VERIFY_SIG against the matching bootloader. The
+	# resulting .px4 is the only one that will boot on a secure
+	# bootloader (the unsigned .bin still ships alongside, for users
+	# who want to sign with a different key out-of-tree).
+	set(_mkfw_image ${PX4_BINARY_DIR}/${PX4_CONFIG}.bin)
+	set(_mkfw_signed_flag)
+	set(_mkfw_extra_depends)
+
+	if(CONFIG_BOARD_SECUREBOOT)
+		# Allow an env var to override the Kconfig default so a release
+		# build can point at a private key that doesn't live in the
+		# repo without having to edit the .px4board. Relative paths
+		# from the .px4board are resolved against the repo root, to
+		# match how CONFIG_PUBLIC_KEYn paths are written.
+		if(DEFINED ENV{BOARD_SECUREBOOT_KEY})
+			set(_secureboot_key $ENV{BOARD_SECUREBOOT_KEY})
+		else()
+			set(_secureboot_key ${CONFIG_BOARD_SECUREBOOT_KEY})
+		endif()
+		if(NOT IS_ABSOLUTE ${_secureboot_key})
+			get_filename_component(_secureboot_key
+				${_secureboot_key} ABSOLUTE BASE_DIR ${PX4_SOURCE_DIR})
+		endif()
+
+		set(_signed_bin ${PX4_BINARY_DIR}/${PX4_CONFIG}_signed.bin)
+		add_custom_command(
+			OUTPUT ${_signed_bin}
+			COMMAND
+				${PYTHON_EXECUTABLE} ${PX4_SOURCE_DIR}/Tools/secure_bootloader/sign_firmware.py
+					--key ${_secureboot_key}
+					${PX4_BINARY_DIR}/${PX4_CONFIG}.bin
+					${_signed_bin}
+			DEPENDS ${PX4_BINARY_DIR}/${PX4_CONFIG}.bin
+			COMMENT "Signing ${PX4_CONFIG}.bin with ${_secureboot_key}"
+			WORKING_DIRECTORY ${PX4_BINARY_DIR}
+		)
+		set(_mkfw_image ${_signed_bin})
+		set(_mkfw_signed_flag --image_signed)
+		set(_mkfw_extra_depends ${_signed_bin})
+
+		# Optional per-board signed TOC block prepended to the signed
+		# app payload. platforms/nuttx/toc/CMakeLists.txt sets
+		# PX4_SIGNED_TOC_BIN when the board ships toc.ld + toc.c.
+		add_subdirectory(toc)
+
+		if(PX4_SIGNED_TOC_BIN)
+			set(_combined_bin ${PX4_BINARY_DIR}/${PX4_CONFIG}_toc_signed.bin)
+			add_custom_command(
+				OUTPUT ${_combined_bin}
+				COMMAND ${CMAKE_COMMAND} -E cat
+					${PX4_SIGNED_TOC_BIN} ${_signed_bin} > ${_combined_bin}
+				DEPENDS ${PX4_SIGNED_TOC_BIN} ${_signed_bin}
+				COMMENT "Prepending signed TOC to ${PX4_CONFIG}_signed.bin"
+				WORKING_DIRECTORY ${PX4_BINARY_DIR}
+			)
+			set(_mkfw_image ${_combined_bin})
+			set(_mkfw_extra_depends ${_combined_bin})
+		endif()
+	endif()
 
 	add_custom_command(
 		OUTPUT ${fw_package}
@@ -310,9 +543,11 @@ if (TARGET parameters_xml AND TARGET airframes_xml)
 				--git_identity ${PX4_SOURCE_DIR}
 				--parameter_xml ${PX4_BINARY_DIR}/parameters.xml
 				--airframe_xml ${PX4_BINARY_DIR}/airframes.xml
-				--image ${PX4_BINARY_DIR}/${PX4_CONFIG}.bin > ${fw_package}
+				${_mkfw_signed_flag}
+				--image ${_mkfw_image} > ${fw_package}
 		DEPENDS
 			${PX4_BINARY_DIR}/${PX4_CONFIG}.bin
+			${_mkfw_extra_depends}
 			airframes_xml
 			parameters_xml
 		COMMENT "Creating ${fw_package}"
@@ -344,8 +579,12 @@ if(${CONFIG_NSH_LIBRARY} MATCHES "y")
 	endif()
 endif()
 
-if("${PX4_BOARD_LABEL}" STREQUAL "bootloader")
+# The consumers of a CAN bootloader in extras (bl_update, the combined image
+# below) assume the STM32 flash base, so other chips do not emit one.
+if(("${PX4_BOARD_LABEL}" STREQUAL "bootloader") OR
+   (("${PX4_BOARD_LABEL}" STREQUAL "canbootloader") AND ("${PX4_CHIP_MANUFACTURER}" STREQUAL "stm")))
 	add_custom_command(OUTPUT ${PX4_BOARD_DIR}/extras/${PX4_BOARD}_bootloader.bin
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${PX4_BOARD_DIR}/extras
 		COMMAND ${CMAKE_OBJCOPY} -O binary ${PX4_BINARY_DIR_REL}/${FW_NAME} ${PX4_BOARD_DIR}/extras/${PX4_BOARD}_bootloader.bin
 		DEPENDS px4
 	)
@@ -372,6 +611,30 @@ if(NOT ("${PX4_BOARD_LABEL}" STREQUAL "bootloader") AND (EXISTS "${PX4_BOARD_DIR
 		WORKING_DIRECTORY ${PX4_BINARY_DIR}
 	)
 	add_custom_target(bootloader_elf DEPENDS ${PX4_BINARY_DIR}/${PX4_BOARD_VENDOR}_${PX4_BOARD_MODEL}_bootloader.elf)
+
+	# CAN node application builds: bootloader + application in one image,
+	# flashed at the start of flash. The application part is the .uavcan.bin
+	# because the CAN bootloader only boots an image with its descriptor CRCs
+	# filled in. STM32 only: prepend_bootloader.py defaults to its flash base.
+	if((TARGET build_uavcan_bl) AND ("${PX4_CHIP_MANUFACTURER}" STREQUAL "stm"))
+		add_custom_command(
+			OUTPUT ${PX4_BINARY_DIR}/${PX4_CONFIG}_with_bootloader.bin
+			COMMAND
+				${PYTHON_EXECUTABLE} ${PX4_SOURCE_DIR}/Tools/prepend_bootloader.py
+					--bootloader ${PX4_BOARD_DIR}/extras/${PX4_BOARD_VENDOR}_${PX4_BOARD_MODEL}_bootloader.bin
+					--app ${PX4_BINARY_DIR}/${uavcan_bl_image_name}
+					--elf $<TARGET_FILE:px4>
+					--output ${PX4_BINARY_DIR}/${PX4_CONFIG}_with_bootloader.bin
+			DEPENDS
+				${PX4_BOARD_DIR}/extras/${PX4_BOARD_VENDOR}_${PX4_BOARD_MODEL}_bootloader.bin
+				${PX4_SOURCE_DIR}/Tools/prepend_bootloader.py
+				${PX4_BINARY_DIR}/${uavcan_bl_image_name}
+				build_uavcan_bl
+				px4
+			COMMENT "Creating ${PX4_CONFIG}_with_bootloader.bin"
+		)
+		add_custom_target(px4_with_bootloader ALL DEPENDS ${PX4_BINARY_DIR}/${PX4_CONFIG}_with_bootloader.bin)
+	endif()
 endif()
 
 
@@ -379,11 +642,14 @@ endif()
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Debug/gdbinit.in ${PX4_BINARY_DIR}/.gdbinit)
 
 # vscode launch.json
-#  skip if built within another cmake project (eg px4_io-v2 with px4_fmu-v5)
-if(NOT NUTTX_DIR MATCHES "external")
+#  skip if built for another target's ROMFS (eg px4_io-v2 with px4_fmu-v5)
+if(NOT PX4_NUTTX_TREE_DIR)
 	if(CONFIG_ARCH_CHIP_MIMXRT1062DVL6A)
 		set(DEBUG_DEVICE "MIMXRT1062XXX6A")
-		set(DEBUG_SVD_FILE "MIMXRT1052.svd")
+		set(DEBUG_SVD_FILE "MIMXRT1062.xml")
+	elseif(CONFIG_ARCH_CHIP_MIMXRT1064DVL6A)
+		set(DEBUG_DEVICE "MIMXRT1064XXX6A")
+		set(DEBUG_SVD_FILE "MIMXRT1064.xml")
 	elseif(CONFIG_ARCH_CHIP_MIMXRT1176DVMAA)
 		set(DEBUG_DEVICE "MIMXRT1176DVMAA")
 		set(DEBUG_SVD_FILE "MIMXRT1176_cm7.xml")
@@ -410,6 +676,12 @@ if(NOT NUTTX_DIR MATCHES "external")
 		set(DEBUG_SVD_FILE "STM32F405.svd")
 	elseif(CONFIG_ARCH_CHIP_STM32F412CE)
 		set(DEBUG_DEVICE "STM32F412CE")
+		set(DEBUG_SVD_FILE "STM32F412.svd")
+	elseif(CONFIG_ARCH_CHIP_STM32F412CG)
+		set(DEBUG_DEVICE "STM32F412CG")
+		set(DEBUG_SVD_FILE "STM32F412.svd")
+	elseif(CONFIG_ARCH_CHIP_STM32F412VG)
+		set(DEBUG_DEVICE "STM32F412VG")
 		set(DEBUG_SVD_FILE "STM32F412.svd")
 	elseif(CONFIG_ARCH_CHIP_STM32F427V)
 		set(DEBUG_DEVICE "STM32F427VI")
@@ -472,6 +744,7 @@ if(NOT NUTTX_DIR MATCHES "external")
 		add_custom_target(jlink-nuttx ALL
 			DEPENDS ${NUTTX_DIR}/tools/jlink-nuttx.so
 		)
+		add_dependencies(jlink-nuttx nuttx_context)
 
 		# JLINK_RTOS_PATH used by launch.json.in
 		set(JLINK_RTOS_PATH ${NUTTX_DIR}/tools/jlink-nuttx.so)
@@ -481,6 +754,11 @@ if(NOT NUTTX_DIR MATCHES "external")
 
 	if(DEBUG_SVD_FILE_PATH)
 		message(STATUS "Found SVD: ${DEBUG_SVD_FILE_PATH}")
+	endif()
+
+	if(NOT CMAKE_GDB)
+		find_program(CMAKE_GDB gdb-multiarch)
+		message(STATUS "Found GDB: ${CMAKE_GDB}")
 	endif()
 
 	if(DEBUG_DEVICE)

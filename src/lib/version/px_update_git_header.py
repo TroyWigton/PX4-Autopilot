@@ -10,6 +10,7 @@ parser = argparse.ArgumentParser(description="""Extract version info from git an
 generate a version header file. The working directory is expected to be
 the root of Firmware.""")
 parser.add_argument('filename', metavar='version.h', help='Header output file')
+parser.add_argument('--git_tag', help='git tag string')
 parser.add_argument('-v', '--verbose', dest='verbose', action='store_true',
                     help='Verbose output', default=False)
 parser.add_argument('--validate', dest='validate', action='store_true',
@@ -36,8 +37,11 @@ header = """
 
 
 # PX4
-git_describe_cmd = 'git describe --exclude ext/* --always --tags --dirty'
-git_tag = subprocess.check_output(git_describe_cmd.split(),
+if args.git_tag:
+    git_tag = args.git_tag
+else:
+    git_describe_cmd = 'git describe --exclude ext/* --always --tags --dirty'
+    git_tag = subprocess.check_output(git_describe_cmd.split(),
                                   stderr=subprocess.STDOUT).decode('utf-8').strip()
 
 try:
@@ -57,17 +61,7 @@ if validate:
     # now check the version format
     m = re.match(r'v([0-9]+)\.([0-9]+)\.[0-9]+(((-dev)|(-alpha[0-9]+)|(-beta[0-9]+)|(-rc[0-9]+))|'\
                  r'(-[0-9]+\.[0-9]+\.[0-9]+((-dev)|(-alpha[0-9]+)|(-beta[0-9]+)|([-]?rc[0-9]+))?))?$', git_tag_test)
-    if m:
-        # format matches, check the major and minor numbers
-        major = int(m.group(1))
-        minor = int(m.group(2))
-        if major < 1 or (major == 1 and minor < 9):
-            print("")
-            print("Error: PX4 version too low, expected at least v1.9.0")
-            print("Check the git tag (current tag: '{:}')".format(git_tag_test))
-            print("")
-            sys.exit(1)
-    else:
+    if not m:
         print("")
         print("Error: the git tag '{:}' does not match the expected format.".format(git_tag_test))
         print("")
@@ -104,6 +98,7 @@ if tag_or_branch is None:
     # replace / so it can be used as directory name
     tag_or_branch = git_branch_name.replace('/', '-')
     # either a release or master branch (used for metadata)
+    # CI uploads to 'master/' on S3 for legacy QGC compatibility
     if not tag_or_branch.startswith('release-'):
         tag_or_branch = 'master'
 
@@ -133,10 +128,31 @@ if (os.path.exists('src/modules/mavlink/mavlink/.git')):
 
 # NuttX
 if (os.path.exists('platforms/nuttx/NuttX/nuttx/.git')):
-    nuttx_git_tags = subprocess.check_output('git -c versionsort.suffix=- tag --sort=v:refname'.split(),
-                                  cwd='platforms/nuttx/NuttX/nuttx', stderr=subprocess.STDOUT).decode('utf-8').strip()
-    nuttx_git_tag = re.findall(r'nuttx-[0-9]+\.[0-9]+\.[0-9]+', nuttx_git_tags)[-1].replace("nuttx-", "v")
-    nuttx_git_tag = re.sub('-.*', '.0', nuttx_git_tag)
+    # The PX4/NuttX fork branch name recorded in .gitmodules is the
+    # authoritative kernel version: px4_firmware_nuttx-X.Y.Z+ is updated
+    # in the same commit as every kernel upgrade. Fall back to git
+    # describe for checkouts that do not follow the fork convention
+    # (e.g. upstream apache/nuttx directly, which carries release tags).
+    nuttx_git_tag = "v0.0.0"
+    try:
+        nuttx_branch = subprocess.check_output(
+            'git config -f .gitmodules submodule.platforms/nuttx/NuttX/nuttx.branch'.split(),
+            stderr=subprocess.STDOUT).decode('utf-8').strip()
+        branch_version = re.match(r'^px4_firmware_nuttx-([0-9]+\.[0-9]+\.[0-9]+)\+?$', nuttx_branch)
+    except subprocess.CalledProcessError:
+        branch_version = None
+    if branch_version:
+        nuttx_git_tag = "v" + branch_version.group(1)
+    else:
+        try:
+            nuttx_describe = subprocess.check_output(
+                'git describe --tags --match nuttx-*'.split(),
+                cwd='platforms/nuttx/NuttX/nuttx', stderr=subprocess.STDOUT).decode('utf-8').strip()
+            describe_version = re.match(r'^nuttx-([0-9]+\.[0-9]+\.[0-9]+)', nuttx_describe)
+            if describe_version:
+                nuttx_git_tag = "v" + describe_version.group(1)
+        except subprocess.CalledProcessError:
+            pass
     nuttx_git_version = subprocess.check_output('git rev-parse --verify HEAD'.split(),
                                       cwd='platforms/nuttx/NuttX/nuttx', stderr=subprocess.STDOUT).decode('utf-8').strip()
     nuttx_git_version_short = nuttx_git_version[0:16]

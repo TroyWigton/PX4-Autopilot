@@ -61,6 +61,7 @@ public:
 
 	void setRangeHeightRef();
 	void enableRangeHeightFusion();
+	void enableConditionalRangeHeightFusion();
 	void disableRangeHeightFusion();
 	bool isIntendingRangeHeightFusion() const;
 
@@ -73,18 +74,23 @@ public:
 	void disableBetaFusion();
 	bool isIntendingBetaFusion() const;
 
+	bool isIntendingAirspeedFusion() const;
+
 	void enableGpsFusion();
 	void disableGpsFusion();
+	void setGpsEnabled(bool enabled);
 	bool isIntendingGpsFusion() const;
+	bool isGnssFaultDetected() const;
+	void setGnssDeadReckonMode();
 
 	void enableGpsHeadingFusion();
 	void disableGpsHeadingFusion();
 	bool isIntendingGpsHeadingFusion() const;
 
-	void enableFlowFusion();
-	void disableFlowFusion();
+	void enableFlowFusion(uint8_t slot = 0);
+	void disableFlowFusion(uint8_t slot = 0);
 	bool isIntendingFlowFusion() const;
-	void setFlowOffset(const matrix::Vector3f &offset);
+	void setFlowOffset(const matrix::Vector3f &offset, uint8_t slot = 0);
 
 	void enableExternalVisionPositionFusion();
 	void disableExternalVisionPositionFusion();
@@ -98,9 +104,11 @@ public:
 	void disableExternalVisionHeadingFusion();
 	bool isIntendingExternalVisionHeadingFusion() const;
 
+	bool isIntendingMagFusion() const;
 	bool isIntendingMagHeadingFusion() const;
 	bool isIntendingMag3DFusion() const;
 	bool isMagHeadingConsistent() const;
+	bool isMagFaultDetected() const;
 	void setMagFuseTypeNone();
 	void enableMagStrengthCheck();
 	void enableMagInclinationCheck();
@@ -108,12 +116,8 @@ public:
 
 	bool isWindVelocityEstimated() const;
 
-	void enableTerrainRngFusion();
-	void disableTerrainRngFusion();
 	bool isIntendingTerrainRngFusion() const;
 
-	void enableTerrainFlowFusion();
-	void disableTerrainFlowFusion();
 	bool isIntendingTerrainFlowFusion() const;
 
 	Eulerf getEulerAngles() const;
@@ -126,11 +130,15 @@ public:
 
 	float getMagHeadingNoise() const;
 
+	void enableGyroBiasEstimation();
+	void disableGyroBiasEstimation();
+
 private:
 	std::shared_ptr<Ekf> _ekf;
 
-	// Pointer to Ekf internal param struct
+	// Pointers to Ekf internal structs
 	parameters *_ekf_params;
+	FusionControl *_fc;
 
 };
 #endif // !EKF_EKF_WRAPPER_H

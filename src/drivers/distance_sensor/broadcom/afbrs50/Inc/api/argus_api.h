@@ -59,6 +59,7 @@ extern "C" {
 #include "argus_res.h"
 #include "argus_pba.h"
 #include "argus_dfm.h"
+#include "argus_nd.h"
 #include "argus_snm.h"
 #include "argus_xtalk.h"
 #include "argus_offset.h"
@@ -160,6 +161,11 @@ status_t Argus_InitMode(argus_hnd_t *hnd, s2pi_slave_t spi_slave, argus_mode_t m
  *          Also refer to #Argus_ReinitMode, which uses a specified measurement
  *          mode instead of the currently active measurement mode.
  *
+ * @note    If a full re-initialization is not desired, refer to the
+ *          #Argus_RestoreDeviceState function that will only re-write the
+ *          register map to the device to restore its state after an power
+ *          cycle.
+ *
  * @param   hnd The API handle; contains all internal states and data.
  *
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
@@ -181,6 +187,11 @@ status_t Argus_Reinit(argus_hnd_t *hnd);
  *
  *          Also refer to #Argus_Reinit, which re-uses the currently active
  *          measurement mode instead of an user specified measurement mode.
+ *
+ * @note    If a full re-initialization is not desired, refer to the
+ *          #Argus_RestoreDeviceState function that will only re-write the
+ *          register map to the device to restore its state after an power
+ *          cycle.
  *
  * @param   hnd The API handle; contains all internal states and data.
  *
@@ -273,6 +284,69 @@ argus_hnd_t *Argus_CreateHandle(void);
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
  *****************************************************************************/
 status_t Argus_DestroyHandle(argus_hnd_t *hnd);
+
+/*!***************************************************************************
+ * @brief   Restores the device state with a re-write of all register values.
+ *
+ * @details The function invalidates and restores the device state by executing
+ *          a re-write of the full register map.
+ *
+ *          The purpose of this function is to recover from known external
+ *          events like power cycles, for example due to sleep / wake-up
+ *          functionality. This can be implemented by cutting off the external
+ *          power supply of the device (e.g. via a MOSFET switch controlled by
+ *          a GPIB pin). By calling this function, the expected state of the
+ *          API is written to the device without the need to fully re-initialize
+ *          the device. Thus, the API can resume where it has stopped as if
+ *          there has never been a power cycle.
+ *
+ *          The internal state machines like the dynamic configuration adaption
+ *          (DCA) algorithm will not be reseted. The API/sensor will immediately
+ *          resume at the last state that was optimized for the given
+ *          environmental conditions.
+ *
+ *          The use case of sleep / wake-up can be implemented as follows:
+ *
+ *          1. In case of ongoing measurements, stop the measurements via
+ *             the #Argus_StopMeasurementTimer function (if started by the
+ *             #Argus_StartMeasurementTimer function).
+ *
+ *          2. Shut down the device by removing the 5V power supply, e.g.
+ *             via a GPIO pin that switches a MOSFET circuit.
+ *
+ *          3. After the desired sleep period, power the device by switching
+ *             the 5V power supply on again. Wait until the power-on-reset
+ *             (POR) is finished (approx. 1 ms) or just repeat step 4 until
+ *             it succeeds.
+ *
+ *          4. Call the #Argus_RestoreDeviceState function to trigger the
+ *             restoration of the device state in the API. Note that the
+ *             function will return an error code if it fails. One can repeat
+ *             the execution of that function a few times until it succeeds.
+ *
+ *          6. Continue with measurements via #Argus_StartMeasurementTimer
+ *             of #Argus_TriggerMeasurement functions as desired.
+ *
+ * @note    If a complete re-initialization (= soft-reset) is desired, see
+ *          the #Argus_Reinit functionality.
+ *
+ * @note    Changing a configuration or calibration parameter will always
+ *          invalidate the device state as well as the state machine of the
+ *          dynamic configuration adaption (DCA) algorithm. In that case, the
+ *          device/API needs a few measurements to adopt to the present
+ *          environmental conditions before the first valid measurement result
+ *          can be obtained. This is almost similar to re-initializing the
+ *          device (see #Argus_Reinit) which would also re-read the EEPROM.
+ *          On the other hand, the #Argus_RestoreDeviceState does not reset
+ *          or re-initialize anything. It just makes sure that the device
+ *          register map (which has changed to its reset values after the
+ *          power cycle) is what the API expects upon the next measurement.
+ *
+ * @param   hnd The device handle object to be invalidated.
+ *
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_RestoreDeviceState(argus_hnd_t *hnd);
 
 /*!**************************************************************************
  * Generic API
@@ -431,6 +505,11 @@ status_t Argus_StartMeasurementTimer(argus_hnd_t *hnd,
  *          that have been started using the #Argus_StartMeasurementTimer
  *          function.
  *
+ *          Note that the function blocks until the current measurements are
+ *          finished before returning. This guarantees that the callback was
+ *          invoked and the #Argus_EvaluateData function may need to be called
+ *          in order to release the data buffer.
+ *
  * @param   hnd The API handle; contains all internal states and data.
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
  *****************************************************************************/
@@ -494,6 +573,39 @@ status_t Argus_StopMeasurementTimer(argus_hnd_t *hnd);
  *****************************************************************************/
 status_t Argus_TriggerMeasurement(argus_hnd_t *hnd,
 				  argus_measurement_ready_callback_t cb);
+
+
+/*!****************************************************************************
+ * @brief   Starts the teach-in measurement mode.
+ *
+ * @details This function starts the teach-in measurement mode which maximizes
+ *          the laser output (within the limits of eye-safety) for better
+ *          visibility. This can be useful when aligning the sensor to a target
+ *          where the laser spot needs to be visible. This is mostly helpful
+ *          for the device variants with visible (red) lasers.
+ *
+ *          The teach-in measurement mode can (and should) be stopped using the
+ *          #Argus_StopTeachInMode function.
+ *
+ * @param   hnd The API handle; contains all internal states and data.
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_StartTeachInMode(argus_hnd_t *hnd);
+
+/*!****************************************************************************
+ * @brief   Stops the teach-in measurement mode.
+ *
+ * @details This function stops the teach-in measurement mode which maximizes
+ *          the laser output (within the limits of eye-safety) for better
+ *          visibility.
+ *
+ *          The teach-in measurement mode can be started using the
+ *          #Argus_StartTeachInMode function.
+ *
+ * @param   hnd The API handle; contains all internal states and data.
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_StopTeachInMode(argus_hnd_t *hnd);
 
 /*!***************************************************************************
  * @brief   Determines whether a data evaluation is pending.
@@ -726,7 +838,7 @@ status_t Argus_ExecuteXtalkCalibrationSequence(argus_hnd_t *hnd);
  *          After calibration has finished successfully, the obtained data is
  *          applied immediately and can be read from the API using the
  *          #Argus_GetCalibrationPixelRangeOffsets or
- *          #Argus_GetCalibrationGlobalRangeOffset function.
+ *          #Argus_GetCalibrationGlobalRangeOffsets function.
  *
  * @param   hnd The API handle; contains all internal states and data.
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
@@ -775,7 +887,7 @@ status_t Argus_ExecuteRelativeRangeOffsetCalibrationSequence(argus_hnd_t *hnd);
  *          After calibration has finished successfully, the obtained data is
  *          applied immediately and can be read from the API using the
  *          #Argus_GetCalibrationPixelRangeOffsets or
- *          #Argus_GetCalibrationGlobalRangeOffset function.
+ *          #Argus_GetCalibrationGlobalRangeOffsets function.
  *
  * @param   hnd The API handle; contains all internal states and data.
  * @param   targetRange The absolute range between the reference plane and the
@@ -967,6 +1079,9 @@ status_t Argus_GetConfigurationShotNoiseMonitorMode(argus_hnd_t *hnd,
 /*!***************************************************************************
 * @brief    Sets the Crosstalk Monitor (XTM) mode to a specified device.
 *
+* @see      Argus_SetConfigurationCrosstalkMonitor for the full configuration
+*           of the crosstalk monitor.
+*
 * @param    hnd The API handle; contains all internal states and data.
 * @param    value The new XTM mode value (true: enabled; false: disabled).
 * @return   Returns the \link #status_t status\endlink (#STATUS_OK on success).
@@ -976,6 +1091,9 @@ status_t Argus_SetConfigurationCrosstalkMonitorMode(argus_hnd_t *hnd,
 
 /*!***************************************************************************
 * @brief    Gets the Crosstalk Monitor (XTM) mode from a specified device.
+*
+* @see      Argus_GetConfigurationCrosstalkMonitor for the full configuration
+*           of the crosstalk monitor.
 *
 * @param    hnd The API handle; contains all internal states and data.
 * @param    value The current XTM mode value (true: enabled; false: disabled).
@@ -1003,6 +1121,27 @@ status_t Argus_SetConfigurationDynamicAdaption(argus_hnd_t *hnd,
  *****************************************************************************/
 status_t Argus_GetConfigurationDynamicAdaption(argus_hnd_t *hnd,
 		argus_cfg_dca_t *value);
+
+/*!***************************************************************************
+ * @brief   Sets the Noise Detectors feature configuration to a specified device.
+ *
+ * @param   hnd The API handle; contains all internal states and data.
+ * @param   value The new ND configuration set.
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_SetConfigurationNoiseDetectors(argus_hnd_t *hnd,
+		argus_cfg_nd_t const *value);
+
+/*!***************************************************************************
+ * @brief   Gets the Noise Detectors feature configuration from a specified device.
+ *
+ * @param   hnd The API handle; contains all internal states and data.
+ * @param   value The current ND configuration set value.
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_GetConfigurationNoiseDetectors(argus_hnd_t *hnd,
+		argus_cfg_nd_t *value);
+
 /*!***************************************************************************
  * @brief   Sets the pixel binning configuration parameters to a specified device.
  *
@@ -1024,6 +1163,32 @@ status_t Argus_GetConfigurationPixelBinning(argus_hnd_t *hnd,
 		argus_cfg_pba_t *value);
 
 /*!***************************************************************************
+ * @brief   Sets the crosstalk monitor (XTM) configuration parameters to a specified device.
+ *
+ * @see     Argus_SetConfigurationCrosstalkMonitorMode for the simpler version
+ *          of the function to only change the crosstalk monitor mode.
+ *
+ * @param   hnd The API handle; contains all internal states and data.
+ * @param   value The new crosstalk monitor configuration parameters.
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_SetConfigurationCrosstalkMonitor(argus_hnd_t *hnd,
+		argus_cfg_xtm_t const *value);
+
+/*!***************************************************************************
+ * @brief   Gets the crosstalk monitor (XTM) configuration parameters from a specified device.
+ *
+ * @see     Argus_GetConfigurationCrosstalkMonitorMode for the simpler version
+ *          of the function to only change the crosstalk monitor mode.
+ *
+ * @param   hnd The API handle; contains all internal states and data.
+ * @param   value The current crosstalk monitor configuration parameters.
+ * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
+ *****************************************************************************/
+status_t Argus_GetConfigurationCrosstalkMonitor(argus_hnd_t *hnd,
+		argus_cfg_xtm_t *value);
+
+/*!***************************************************************************
  * @brief   Gets the current unambiguous range in mm.
  *
  * @param   hnd The API handle; contains all internal states and data.
@@ -1043,28 +1208,40 @@ status_t Argus_GetConfigurationUnambiguousRange(argus_hnd_t *hnd,
  ****************************************************************************/
 
 /*!***************************************************************************
- * @brief   Sets the global range offset value to a specified device.
+ * @brief   Sets the global range offset values to a specified device.
  *
- * @details The global range offset is subtracted from the raw range values.
+ * @details The global range offsets are subtracted from the raw range values.
+ *          There are two distinct values that are applied in low or high
+ *          power stage setting respectively.
  *
  * @param   hnd The API handle; contains all internal states and data.
- * @param   value The new global range offset in meter and Q0.15 format.
+ * @param   offset_low The new global range offset for the low power stage in
+ *                     meter and Q0.15 format.
+ * @param   offset_high The new global range offset for the high power stage in
+ *                      meter and Q0.15 format.
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
  *****************************************************************************/
-status_t Argus_SetCalibrationGlobalRangeOffset(argus_hnd_t *hnd,
-		q0_15_t value);
+status_t Argus_SetCalibrationGlobalRangeOffsets(argus_hnd_t *hnd,
+		q0_15_t offset_low,
+		q0_15_t offset_high);
 
 /*!***************************************************************************
- * @brief   Gets the global range offset value from a specified device.
+ * @brief   Gets the global range offset values from a specified device.
  *
- * @details The global range offset is subtracted from the raw range values.
+ * @details The global range offsets are subtracted from the raw range values.
+ *          There are two distinct values that are applied in low or high
+ *          power stage setting respectively.
  *
  * @param   hnd The API handle; contains all internal states and data.
- * @param   value The current global range offset in meter and Q0.15 format.
+ * @param   offset_low The current range offset for the low power stage in
+ *                     meter and Q0.15 format.
+ * @param   offset_high The current global range offset for the high power stage
+ *                      in meter and Q0.15 format.
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
  *****************************************************************************/
-status_t Argus_GetCalibrationGlobalRangeOffset(argus_hnd_t *hnd,
-		q0_15_t *value);
+status_t Argus_GetCalibrationGlobalRangeOffsets(argus_hnd_t *hnd,
+		q0_15_t *offset_low,
+		q0_15_t *offset_high);
 
 /*!***************************************************************************
  * @brief   Sets the relative pixel offset table to a specified device.
@@ -1182,6 +1359,10 @@ void Argus_GetPixelRangeOffsets_Callback(argus_cal_offset_table_t *offsets,
  *          range offset calibration sequence and generate the offset data.\n
  *          Units: msec.
  *
+ * @note    Since the range offset calibration is executed twice (once for
+ *          low and once for high laser power stages), the actual calibration
+ *          time will be twice as long as set by the sample time parameter.
+ *
  * @param   hnd The API handle; contains all internal states and data.
  * @param   value The new range offset calibration sequence sample time.
  * @return  Returns the \link #status_t status\endlink (#STATUS_OK on success).
@@ -1194,6 +1375,10 @@ status_t Argus_SetCalibrationRangeOffsetSequenceSampleTime(argus_hnd_t *hnd, uin
  * @details Gets the measurement sample acquisition time for executing the
  *          range offset calibration sequence and generate the offset data.\n
  *          Units: msec.
+ *
+ * @note    Since the range offset calibration is executed twice (once for
+ *          low and once for high laser power stages), the actual calibration
+ *          time will be twice as long as set by the sample time parameter.
  *
  * @param   hnd The API handle; contains all internal states and data.
  * @param   value The current range offset calibration sequence sample time.

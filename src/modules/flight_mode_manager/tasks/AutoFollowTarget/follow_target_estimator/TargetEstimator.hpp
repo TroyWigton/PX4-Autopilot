@@ -157,7 +157,7 @@ protected:
 	 *
 	 * @param follow_target GPS data last received from target
 	 */
-	void measurement_update(follow_target_s follow_target);
+	void measurement_update(const follow_target_s &follow_target);
 
 	/**
 	 * Perform prediction step based on simple position-velocity-acceleration model of a point mass
@@ -166,6 +166,12 @@ protected:
 	 * @param deltatime time [s] since the last prediction or measurement update
 	 */
 	void prediction_update(float deltatime);
+
+	/**
+	 * Take the local position reference the states are projected against, and restart the estimate when it
+	 * moved, for example after an estimator switch, so that old and new frame never mix
+	 */
+	void reset_on_reference_change();
 
 	/**
 	 * Get current LAT/LON/ALT estimate of target
@@ -186,10 +192,14 @@ protected:
 	 */
 	void reset();
 
-	filter_gains_s _filter_gains;
+	// zero so that the first update computes the gains, update_filter_gains() skips them when the
+	// responsiveness it finds already matches the parameter
+	filter_gains_s _filter_gains{};
 	filter_states_s _filter_states;
 
 	MapProjection _reference_position{};
+	uint64_t _ref_timestamp{0};		// the local position reference the states are projected against
+	float _ref_alt{NAN};
 	vehicle_local_position_s _vehicle_local_position{};
 
 	hrt_abstime _last_iteration_timestamp{0};

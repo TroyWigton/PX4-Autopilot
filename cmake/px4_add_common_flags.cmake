@@ -105,6 +105,7 @@ function(px4_add_common_flags)
 			-Wno-unknown-warning-option
 			-Wno-unused-const-variable
 			-Wno-varargs
+			-Wno-vla-cxx-extension # FIXME: do not use variable length arrays
 		)
 
 	elseif ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
@@ -116,6 +117,12 @@ function(px4_add_common_flags)
 
 		if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 9.3)
 			add_compile_options(-Wno-stringop-truncation)
+		endif()
+
+		if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+			# GCC before 9 ignores _Pragma inside a macro expansion, so the DEFINE_PARAMETERS
+			# layout check cannot silence its own offsetof warning there.
+			add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-invalid-offsetof>)
 		endif()
 
 		add_compile_options(
@@ -161,7 +168,7 @@ function(px4_add_common_flags)
 		-Wno-overloaded-virtual # TODO: fix and remove
 	)
 
-	if((NOT CMAKE_BUILD_TYPE STREQUAL FuzzTesting) AND (NOT PX4_CONFIG MATCHES "px4_sitl"))
+	if((NOT BUILD_TESTING) AND (NOT PX4_CONFIG MATCHES "px4_sitl"))
 		list(APPEND cxx_flags
 			-fno-rtti
 		)

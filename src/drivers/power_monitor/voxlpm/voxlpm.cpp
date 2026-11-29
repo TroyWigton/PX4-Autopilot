@@ -54,7 +54,7 @@ VOXLPM::VOXLPM(const I2CSPIDriverConfig &config) :
 	_sample_perf(perf_alloc(PC_ELAPSED, MODULE_NAME": sample")),
 	_comms_errors(perf_alloc(PC_COUNT, MODULE_NAME": comms_errors")),
 	_ch_type((VOXLPM_CH_TYPE)config.custom1),
-	_battery(1, this, _meas_interval_us, battery_status_s::BATTERY_SOURCE_POWER_MODULE)
+	_battery(1, this, _meas_interval_us, battery_status_s::SOURCE_POWER_MODULE)
 {
 }
 
@@ -74,12 +74,16 @@ VOXLPM::init()
 		_battery.setConnected(false);
 		_battery.updateVoltage(0.f);
 		_battery.updateCurrent(0.f);
-		_battery.updateAndPublishBatteryStatus(hrt_absolute_time());
 	}
 
 	/* do I2C init, it will probe the bus for two possible configurations, LTC2946 or INA231 */
 	if (I2C::init() != OK) {
 		return ret;
+	}
+
+	// Don't actually publish anything unless we have had a successful probe
+	if (_ch_type == VOXLPM_CH_TYPE_VBATT) {
+		_battery.updateAndPublishBatteryStatus(hrt_absolute_time());
 	}
 
 	/* If we've probed and succeeded we'll have an accurate address here for the VBat addr */
@@ -250,11 +254,11 @@ VOXLPM::print_status()
 
 	switch (_pm_type) {
 	case VOXLPM_TYPE_V2_LTC:
-		printf("- V2 (LTC2964)\n");
+		PX4_INFO("- V2 (LTC2964)");
 		break;
 
 	case VOXLPM_TYPE_V3_INA:
-		printf("- V3 (INA231)\n");
+		PX4_INFO("- V3 (INA231)");
 		break;
 
 	default:
@@ -263,27 +267,27 @@ VOXLPM::print_status()
 
 	switch (_ch_type) {
 	case VOXLPM_CH_TYPE_VBATT:
-		printf("- type: BATT\n");
+		PX4_INFO("- type: BATT");
 		break;
 
 	case VOXLPM_CH_TYPE_P5VDC:
-		printf("- type: P5VDC\n");
+		PX4_INFO("- type: P5VDC");
 		break;
 
 	case VOXLPM_CH_TYPE_P12VDC:
-		printf("- type: P12VDC\n");
+		PX4_INFO("- type: P12VDC");
 		break;
 
 	default:
-		printf("- type: UNKOWN\n");
+		PX4_INFO("- type: UNKOWN");
 		break;
 	}
 
-	printf("  - voltage: %9.4f VDC \n", (double)_voltage);
-	printf("  - current: %9.4f ADC \n", (double)_amperage);
-	printf("  - shunt: %9.4f mV, %9.4f mA\n", (double)_vshunt * 1000, (double)_vshuntamps * 1000);
-	printf("  - rsense: %9.6f ohm, cal: %i\n", (double)_rshunt, _cal);
-	printf("  - meas interval:  %u us \n", _meas_interval_us);
+	PX4_INFO("  - voltage: %9.4f VDC ", (double)_voltage);
+	PX4_INFO("  - current: %9.4f ADC ", (double)_amperage);
+	PX4_INFO("  - shunt: %9.4f mV, %9.4f mA", (double)_vshunt * 1000, (double)_vshuntamps * 1000);
+	PX4_INFO("  - rsense: %9.6f ohm, cal: %i", (double)_rshunt, _cal);
+	PX4_INFO("  - meas interval:  %u us ", _meas_interval_us);
 }
 
 void
@@ -420,7 +424,7 @@ VOXLPM::measure_ina231()
 
 	int16_t vshunt = -1;
 	uint16_t vbus = -1;
-	uint16_t amps = 0;
+	int16_t amps = 0;
 
 	int vshunt_ret = read_reg_buf(INA231_REG_SHUNTVOLTAGE, raw_vshunt, sizeof(raw_vshunt));
 	int vbus_ret = read_reg_buf(INA231_REG_BUSVOLTAGE, raw_vbus, sizeof(raw_vbus));

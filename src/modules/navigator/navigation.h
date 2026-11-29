@@ -46,18 +46,6 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#if defined(MEMORY_CONSTRAINED_SYSTEM)
-#  define NUM_MISSIONS_SUPPORTED 50
-#elif defined(__PX4_POSIX)
-#  define NUM_MISSIONS_SUPPORTED (UINT16_MAX-1) // This is allocated as needed.
-#elif defined(RAM_BASED_MISSIONS)
-#  define NUM_MISSIONS_SUPPORTED 500
-#else
-#  define NUM_MISSIONS_SUPPORTED 500
-#endif
-
-#define NAV_EPSILON_POSITION	0.001f	/**< Anything smaller than this is considered zero */
-
 /* compatible to mavlink MAV_CMD */
 enum NAV_CMD {
 	NAV_CMD_IDLE = 0,
@@ -85,10 +73,13 @@ enum NAV_CMD {
 	NAV_CMD_DO_MOUNT_CONFIGURE = 204,
 	NAV_CMD_DO_MOUNT_CONTROL = 205,
 	NAV_CMD_DO_GRIPPER = 211,
+	NAV_CMD_DO_AUTOTUNE_ENABLE = 212,
 	NAV_CMD_DO_SET_CAM_TRIGG_INTERVAL = 214,
 	NAV_CMD_DO_SET_CAM_TRIGG_DIST = 206,
 	NAV_CMD_OBLIQUE_SURVEY = 260,
+	NAV_CMD_COMPONENT_ARM_DISARM = 400,
 	NAV_CMD_SET_CAMERA_MODE = 530,
+	NAV_CMD_SET_CAMERA_SOURCE = 534,
 	NAV_CMD_SET_CAMERA_ZOOM = 531,
 	NAV_CMD_SET_CAMERA_FOCUS = 532,
 	NAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW = 1000,
@@ -160,6 +151,7 @@ struct mission_item_s {
 			union {
 				float time_inside;		/**< time that the MAV should stay inside the radius before advancing in seconds */
 				float circle_radius;		/**< geofence circle radius in meters (only used for NAV_CMD_NAV_FENCE_CIRCLE*) */
+				float land_abort_min_alt;	/**< minimum abort altitude above landing point in meters (only used for NAV_CMD_LAND) */
 			};
 			float acceptance_radius;		/**< default radius in which the mission is accepted as reached in meters */
 			float loiter_radius;			/**< loiter radius in meters, 0 for a VTOL to hover, negative for counter-clockwise */
@@ -200,16 +192,18 @@ struct mission_item_s {
 
 /**
  * dataman housekeeping information for a specific item.
- * Corresponds to the first dataman entry of DM_KEY_FENCE_POINTS and DM_KEY_SAFE_POINTS
+ * Corresponds to the dataman entry of DM_KEY_FENCE_POINTS_STATE and DM_KEY_SAFE_POINTS_STATE
  */
 struct mission_stats_entry_s {
+	uint32_t opaque_id;			/**< opaque identifier for current stored mission stats */
 	uint16_t num_items;			/**< total number of items stored (excluding this one) */
-	uint16_t update_counter;			/**< This counter is increased when (some) items change (this can wrap) */
+	uint8_t dataman_id;			/**< dm_item_t storage place*/
+	uint8_t padding[1];
 };
 
 /**
  * Geofence vertex point.
- * Corresponds to the DM_KEY_FENCE_POINTS dataman item
+ * Corresponds to the DM_KEY_FENCE_POINTS_0 dataman item
  */
 struct mission_fence_point_s {
 	double lat;
@@ -228,16 +222,28 @@ struct mission_fence_point_s {
 };
 
 /**
- * @brief Return to launch position.
- * Defines the position and landing yaw for the return to launch destination.
+ * @brief Position and yaw setpoint struct.
+ * Used in Return state machine.
  *
  */
-struct DestinationPosition {
-	double lat;	/**< latitude in WGS84 [rad].*/
-	double lon;	/**< longitude in WGS84 [rad].*/
-	float alt;	/**< altitude in MSL [m].*/
-	float yaw;	/**< final yaw when landed [rad].*/
+struct PositionYawSetpoint {
+	double lat;	/**< latitude setpoint in WGS84 [rad].*/
+	double lon;	/**< longitude setpoint in WGS84 [rad].*/
+	float alt;	/**< altitude setpoint in MSL [m].*/
+	float yaw;	/**< yaw setpoint [rad].*/
 };
+
+
+/**
+ * Crc32 mission item struct.
+ * Used to pack relevant mission item ifnromation for us in crc32 mission calculation.
+ */
+typedef struct __attribute__((packed)) CrcMissionItem {
+	uint8_t frame;
+	uint16_t command;
+	uint8_t autocontinue;
+	float params[7];
+} CrcMissionItem_t;
 
 #if (__GNUC__ >= 5) || __clang__
 #pragma GCC diagnostic pop

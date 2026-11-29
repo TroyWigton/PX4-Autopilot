@@ -31,11 +31,24 @@
 #
 ############################################################################
 
-if(${CMAKE_VERSION} VERSION_LESS "3.11")
-    message(WARNING "skipping uxrce_dds_client, Micro-XRCE-DDS-Client needs to be fixed to work with CMAKE_VERSION ${CMAKE_VERSION}")
+if(${CMAKE_VERSION} VERSION_LESS_EQUAL "3.15")
+	message(WARNING "skipping uxrce_dds_client, Micro-XRCE-DDS-Client needs to be fixed to work with CMAKE_VERSION ${CMAKE_VERSION}")
 
 else()
-	px4_add_git_submodule(TARGET git_micro_xrce_dds_client PATH "${CMAKE_CURRENT_LIST_DIR}/Micro-XRCE-DDS-Client")
+	if(CONFIG_UXRCE_DDS_CLIENT_USE_DDS_V3)
+		message(WARNING "Using Micro-XRCE-DDS-Client v3 for uxrce_dds_client module")
+		set(microxrceddsclient_src_dir   ${CMAKE_CURRENT_SOURCE_DIR}/Micro-XRCE-DDS-Client-v3)
+	else()
+		set(microxrceddsclient_src_dir   ${CMAKE_CURRENT_SOURCE_DIR}/Micro-XRCE-DDS-Client)
+	endif()
+	set(microxrceddsclient_build_dir ${CMAKE_CURRENT_BINARY_DIR})
+
+	# Upper bound for the UDP receive buffer
+	if(CONFIG_NET_ETH_PKTSIZE)
+		set(microxrceddsclient_udp_mtu_arg -DUCLIENT_UDP_TRANSPORT_MTU:STRING=${CONFIG_NET_ETH_PKTSIZE})
+	endif()
+
+	px4_add_git_submodule(TARGET git_micro_xrce_dds_client PATH "${microxrceddsclient_src_dir}")
 
 	# If a toolchain file is given, explicitly define its path when building the Micro-XRCE-DDS-CLient
 	if(CMAKE_TOOLCHAIN_FILE MATCHES "cmake$")
@@ -58,11 +71,18 @@ else()
 		set(lib_dir "lib")
 	endif()
 
-	set(microxrceddsclient_src_dir   ${CMAKE_CURRENT_SOURCE_DIR}/Micro-XRCE-DDS-Client)
-	set(microxrceddsclient_build_dir ${CMAKE_CURRENT_BINARY_DIR})
+	if(PX4_PLATFORM STREQUAL "nuttx")
+		set(c_flags_with_includes "${c_flags_with_includes} -Wno-cast-align -D__PX4_NUTTX")
+	endif()
+
+	# Match UXRCE_DDS_CLIENT_UDP in uxrce_dds_client.h: NuttX targets without Ethernet have no UDP transport
+	if(PX4_PLATFORM STREQUAL "nuttx" AND NOT CONFIG_NET_ETHERNET)
+		set(uclient_profile_udp OFF)
+	else()
+		set(uclient_profile_udp ON)
+	endif()
 
 	include(ExternalProject)
-
 	ExternalProject_Add(
 		libmicroxrceddsclient_project
 		PREFIX      ${microxrceddsclient_build_dir}
@@ -77,7 +97,8 @@ else()
 			-DCMAKE_EXE_LINKER_FLAGS:STRING=${CMAKE_EXE_LINKER_FLAGS}
 			-DUCLIENT_PIC:BOOL=OFF
 			-DUCLIENT_PROFILE_TCP:BOOL=OFF
-			-DUCLIENT_PROFILE_UDP:BOOL=ON
+			-DUCLIENT_PROFILE_UDP:BOOL=${uclient_profile_udp}
+			${microxrceddsclient_udp_mtu_arg}
 			-DUCLIENT_PROFILE_SERIAL:BOOL=ON
 			-DUCLIENT_PROFILE_DISCOVERY:BOOL=OFF
 			-DUCLIENT_PROFILE_CUSTOM_TRANSPORT:BOOL=OFF
@@ -114,16 +135,24 @@ else()
 	target_include_directories(microxrceddsclient INTERFACE ${microxrceddsclient_build_dir}/include)
 
 
+	# PX4's topics, then those of out-of-tree messages listed in $EXTERNAL_MODULES_LOCATION/msg/dds_topics.yaml
+	set(dds_topics_files ${CMAKE_CURRENT_SOURCE_DIR}/dds_topics.yaml)
+	if(EXTERNAL_MODULES_LOCATION AND EXISTS ${EXTERNAL_MODULES_LOCATION}/msg/dds_topics.yaml)
+		list(APPEND dds_topics_files ${EXTERNAL_MODULES_LOCATION}/msg/dds_topics.yaml)
+	endif()
+	set(dds_topics_args)
+	foreach(dds_topics_file ${dds_topics_files})
+		list(APPEND dds_topics_args --dds-topics-file ${dds_topics_file})
+	endforeach()
 
 	add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dds_topics.h
 		COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/generate_dds_topics.py
-			--topic-msg-dir ${PX4_SOURCE_DIR}/msg
 			--client-outdir ${CMAKE_CURRENT_BINARY_DIR}
-			--dds-topics-file ${CMAKE_CURRENT_SOURCE_DIR}/dds_topics.yaml
+			${dds_topics_args}
 			--template_file ${CMAKE_CURRENT_SOURCE_DIR}/dds_topics.h.em
 		DEPENDS
 			${CMAKE_CURRENT_SOURCE_DIR}/generate_dds_topics.py
-			${CMAKE_CURRENT_SOURCE_DIR}/dds_topics.yaml
+			${dds_topics_files}
 			${CMAKE_CURRENT_SOURCE_DIR}/dds_topics.h.em
 		COMMENT "Generating XRCE-DDS topic bridge"
 	)
@@ -135,12 +164,7 @@ else()
 		STACK_MAIN 9000
 		INCLUDES
 			${CMAKE_CURRENT_SOURCE_DIR}
-		COMPILE_FLAGS
-			#-O0
-			# -DDEBUG_BUILD
-			${MAX_CUSTOM_OPT_LEVEL}
 		SRCS
-			${CMAKE_CURRENT_BINARY_DIR}/dds_topics.h
 			uxrce_dds_client.cpp
 			uxrce_dds_client.h
 			vehicle_command_srv.cpp
@@ -148,6 +172,8 @@ else()
 			srv_base.cpp
 			srv_base.h
 		DEPENDS
+			git_micro_xrce_dds_client
+			libmicroxrceddsclient_project
 			microxrceddsclient
 			libmicroxrceddsclient
 			libmicrocdr

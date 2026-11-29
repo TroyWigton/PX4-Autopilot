@@ -39,7 +39,6 @@
 
 #include <px4_platform_common/defines.h>
 #include <px4_platform_common/workqueue.h>
-#include <px4_platform_common/defines.h>
 #include <px4_platform_common/time.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -97,4 +96,3 @@ void init(int argc, char *argv[], const char *app_name)
 }
 
 }
-

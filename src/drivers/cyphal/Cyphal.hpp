@@ -49,7 +49,7 @@
 #include <uORB/topics/actuator_outputs.h>
 #include <uORB/topics/battery_status.h>
 #include <uORB/topics/parameter_update.h>
-#include <uORB/topics/sensor_gps.h>
+#include <uORB/topics/sensor_gnss.h>
 
 #include <canard.h>
 
@@ -87,8 +87,7 @@ public:
 		  _node_mutex(node_mutex),
 		  _pub_manager(pub_manager) {}
 
-	bool updateOutputs(bool stop_motors, uint16_t outputs[MAX_ACTUATORS],
-			   unsigned num_outputs, unsigned num_control_groups_updated) override;
+	bool updateOutputs(float outputs[MAX_ACTUATORS], unsigned num_outputs, unsigned num_control_groups_updated) override;
 
 	void printInfo() { _mixing_output.printStatus(); }
 
@@ -137,6 +136,9 @@ private:
 	// Sends a heartbeat at 1s intervals
 	void sendHeartbeat();
 
+	// Sends a port.List at 3s intervals
+	void sendPortList();
+
 	px4::atomic_bool _task_should_exit{false};	///< flag to indicate to tear down the CAN driver
 
 	bool _initialized{false};		///< number of actuators currently available
@@ -158,9 +160,9 @@ private:
 	CanardTransferID _uavcan_node_heartbeat_transfer_id{0};
 
 	DEFINE_PARAMETERS(
-		(ParamInt<px4::params::CYPHAL_ENABLE>) _param_uavcan_v1_enable,
-		(ParamInt<px4::params::CYPHAL_ID>) _param_uavcan_v1_id,
-		(ParamInt<px4::params::CYPHAL_BAUD>) _param_uavcan_v1_baud
+		(ParamInt<px4::params::CYPHAL_ENABLE>) _param_cyphal_enable,
+		(ParamInt<px4::params::CYPHAL_ID>) _param_cyphal_id,
+		(ParamInt<px4::params::CYPHAL_BAUD>) _param_cyphal_baud
 	)
 
 	UavcanParamManager _param_manager;

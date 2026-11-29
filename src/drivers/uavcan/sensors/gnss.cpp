@@ -45,19 +45,22 @@
 
 #include <drivers/drv_hrt.h>
 #include <systemlib/err.h>
+#include <systemlib/system_time_source.h>
 #include <mathlib/mathlib.h>
+#include <matrix/math.hpp>
 #include <lib/parameters/param.h>
 
 using namespace time_literals;
 
 const char *const UavcanGnssBridge::NAME = "gnss";
 
-UavcanGnssBridge::UavcanGnssBridge(uavcan::INode &node) :
-	UavcanSensorBridgeBase("uavcan_gnss", ORB_ID(sensor_gps)),
+UavcanGnssBridge::UavcanGnssBridge(uavcan::INode &node, NodeInfoPublisher *node_info_publisher) :
+	UavcanSensorBridgeBase("uavcan_gnss", ORB_ID(sensor_gnss), node_info_publisher),
 	_node(node),
 	_sub_auxiliary(node),
 	_sub_fix(node),
 	_sub_fix2(node),
+	_sub_moving_baseline_data(node),
 	_pub_moving_baseline_data(node),
 	_pub_rtcm_stream(node),
 	_channel_using_fix2(new bool[_max_channels])
@@ -73,7 +76,10 @@ UavcanGnssBridge::~UavcanGnssBridge()
 {
 	delete [] _channel_using_fix2;
 	perf_free(_rtcm_stream_pub_perf);
+	perf_free(_rtcm_stream_pub_failed_perf);
 	perf_free(_moving_baseline_data_pub_perf);
+	perf_free(_moving_baseline_data_pub_failed_perf);
+	perf_free(_moving_baseline_data_sub_perf);
 }
 
 int
@@ -100,7 +106,6 @@ UavcanGnssBridge::init()
 		return res;
 	}
 
-
 	// UAVCAN_PUB_RTCM
 	int32_t uavcan_pub_rtcm = 0;
 	param_get(param_find("UAVCAN_PUB_RTCM"), &uavcan_pub_rtcm);
@@ -109,6 +114,7 @@ UavcanGnssBridge::init()
 		_publish_rtcm_stream = true;
 		_pub_rtcm_stream.setPriority(uavcan::TransferPriority::NumericallyMax);
 		_rtcm_stream_pub_perf = perf_alloc(PC_INTERVAL, "uavcan: gnss: rtcm stream pub");
+		_rtcm_stream_pub_failed_perf = perf_alloc(PC_COUNT, "uavcan: gnss: rtcm stream pub failed");
 	}
 
 	// UAVCAN_PUB_MBD
@@ -119,6 +125,16 @@ UavcanGnssBridge::init()
 		_publish_moving_baseline_data = true;
 		_pub_moving_baseline_data.setPriority(uavcan::TransferPriority::NumericallyMax);
 		_moving_baseline_data_pub_perf = perf_alloc(PC_INTERVAL, "uavcan: gnss: moving baseline data rtcm stream pub");
+		_moving_baseline_data_pub_failed_perf = perf_alloc(PC_COUNT, "uavcan: gnss: moving baseline data rtcm stream pub failed");
+	}
+
+	// UAVCAN_SUB_MBD
+	int32_t uavcan_sub_mbd = 0;
+	param_get(param_find("UAVCAN_SUB_MBD"), &uavcan_sub_mbd);
+
+	if (uavcan_sub_mbd == 1) {
+		res = _sub_moving_baseline_data.start(MovingBaselineDataCbBinder(this, &UavcanGnssBridge::moving_baseline_data_sub_cb));
+		_moving_baseline_data_sub_perf = perf_alloc(PC_INTERVAL, "uavcan: gnss: moving baseline data rtcm stream sub");
 	}
 
 	return res;
@@ -155,7 +171,7 @@ UavcanGnssBridge::gnss_fix_sub_cb(const uavcan::ReceivedDataStructure<uavcan::eq
 	float vel_cov[9];
 	msg.velocity_covariance.unpackSquareMatrix(vel_cov);
 
-	process_fixx(msg, fix_type, pos_cov, vel_cov, valid_pos_cov, valid_vel_cov, NAN, NAN, NAN);
+	process_fixx(msg, fix_type, pos_cov, vel_cov, valid_pos_cov, valid_vel_cov, -1, -1, 0, 0);
 }
 
 void
@@ -254,8 +270,8 @@ UavcanGnssBridge::gnss_fix2_sub_cb(const uavcan::ReceivedDataStructure<uavcan::e
 			vel_cov[7] = msg.covariance[19];
 			vel_cov[8] = msg.covariance[20];
 		}
+		break;
 
-	/* FALLTHROUGH */
 	case 36: {
 			// Full matrix 6x6.
 			// This code has been carefully optimized by hand. We could use unpackSquareMatrix(), but it's slow.
@@ -295,25 +311,89 @@ UavcanGnssBridge::gnss_fix2_sub_cb(const uavcan::ReceivedDataStructure<uavcan::e
 		}
 	}
 
-	float heading = NAN;
-	float heading_offset = NAN;
-	float heading_accuracy = NAN;
+	int32_t noise_per_ms = -1;
+	int32_t jamming_indicator = -1;
+	uint8_t jamming_state = 0;
+	uint8_t spoofing_state = 0;
 
-	// Use ecef_position_velocity for now... There is no heading field
+	// HACK: Use ecef_position_velocity for noise, jamming and spoofing, which Fix2 has no fields for. Its velocity_xyz
+	// carried the heading from older node firmware, which is ignored: heading only comes from RelPosHeading.
 	if (!msg.ecef_position_velocity.empty()) {
-		heading = msg.ecef_position_velocity[0].velocity_xyz[0];
+		noise_per_ms = msg.ecef_position_velocity[0].position_xyz_mm[0];
+		jamming_indicator = msg.ecef_position_velocity[0].position_xyz_mm[1];
 
-		if (!std::isnan(msg.ecef_position_velocity[0].velocity_xyz[1])) {
-			heading_offset = msg.ecef_position_velocity[0].velocity_xyz[1];
-		}
-
-		if (!std::isnan(msg.ecef_position_velocity[0].velocity_xyz[2])) {
-			heading_accuracy = msg.ecef_position_velocity[0].velocity_xyz[2];
-		}
+		jamming_state = msg.ecef_position_velocity[0].position_xyz_mm[2] >> 8;
+		spoofing_state = msg.ecef_position_velocity[0].position_xyz_mm[2] & 0xFF;
 	}
 
-	process_fixx(msg, fix_type, pos_cov, vel_cov, valid_covariances, valid_covariances, heading, heading_offset,
-		     heading_accuracy);
+	process_fixx(msg, fix_type, pos_cov, vel_cov, valid_covariances, valid_covariances, noise_per_ms,
+		     jamming_indicator, jamming_state, spoofing_state);
+}
+
+void UavcanGnssBridge::moving_baseline_data_sub_cb(const
+		uavcan::ReceivedDataStructure<ardupilot::gnss::MovingBaselineData> &msg)
+{
+	perf_count(_moving_baseline_data_sub_perf);
+
+	size_t total_bytes = msg.data.size();
+	size_t written = 0;
+
+	while (written < total_bytes) {
+		gps_dump_s dump = {};
+		dump.timestamp = hrt_absolute_time();
+
+		DeviceId device_id = {};
+		device_id.devid_s.bus_type = DeviceBusType::DeviceBusType_UAVCAN;
+		device_id.devid_s.bus = 0;
+		device_id.devid_s.address = msg.getSrcNodeID().get() & 0xFF;
+		device_id.devid_s.devtype = DRV_GPS_DEVTYPE_UAVCAN;
+
+		dump.instance = 0; // TODO: How can we determine the instance? Startup order of CANnodes is non-deterministic.
+		dump.device_id = device_id.devid;
+
+		size_t remaining = total_bytes - written;
+		size_t write_len = remaining < sizeof(dump.data) ? remaining : sizeof(dump.data);
+
+		memcpy(dump.data, msg.data.begin() + written, write_len);
+		dump.len = write_len;
+		dump.len &= 0x7F; // MSB of len is direction - 0 is from the device
+
+		written += write_len;
+
+		_gps_dump_pub.publish(dump);
+	}
+}
+
+// Fix and Fix2 define UTC = GPS - num_leap_seconds + 9 = TAI - num_leap_seconds - 10, in seconds.
+// Zero means unknown, so a timestamp smaller than the correction must not wrap into a valid-looking time.
+template <typename FixType>
+static uint64_t gnss_time_to_utc_usec(const FixType &msg)
+{
+	int64_t correction_usec = 0;
+
+	switch (msg.gnss_time_standard) {
+	case FixType::GNSS_TIME_STANDARD_UTC:
+		return msg.gnss_timestamp.usec;
+
+	case FixType::GNSS_TIME_STANDARD_GPS:
+		correction_usec = (msg.num_leap_seconds - 9) * 1'000'000LL;
+		break;
+
+	case FixType::GNSS_TIME_STANDARD_TAI:
+		correction_usec = (msg.num_leap_seconds + 10) * 1'000'000LL;
+		break;
+
+	default:
+		return 0;
+	}
+
+	if (msg.num_leap_seconds == FixType::NUM_LEAP_SECONDS_UNKNOWN) {
+		return 0;
+	}
+
+	// gnss_timestamp is uint56, so it fits in int64.
+	const int64_t utc_usec = static_cast<int64_t>(msg.gnss_timestamp.usec) - correction_usec;
+	return utc_usec > 0 ? static_cast<uint64_t>(utc_usec) : 0;
 }
 
 template <typename FixType>
@@ -321,48 +401,57 @@ void UavcanGnssBridge::process_fixx(const uavcan::ReceivedDataStructure<FixType>
 				    uint8_t fix_type,
 				    const float (&pos_cov)[9], const float (&vel_cov)[9],
 				    const bool valid_pos_cov, const bool valid_vel_cov,
-				    const float heading, const float heading_offset,
-				    const float heading_accuracy)
+				    const int32_t noise_per_ms,
+				    const int32_t jamming_indicator, const uint8_t jamming_state,
+				    const uint8_t spoofing_state)
 {
-	sensor_gps_s report{};
-	report.device_id = get_device_id();
+	sensor_gnss_s sensor_gnss{};
+
+	sensor_gnss.device_id = make_uavcan_device_id(msg);
+
+	// Register GPS capability with NodeInfoPublisher after first successful message
+	if (_node_info_publisher != nullptr) {
+		_node_info_publisher->registerDeviceCapability(msg.getSrcNodeID().get(),
+				sensor_gnss.device_id,
+				device_information_s::DEVICE_TYPE_GPS);
+	}
 
 	/*
 	 * FIXME HACK
 	 * There used to be the following line of code:
-	 * 	report.timestamp_position = msg.getMonotonicTimestamp().toUSec();
+	 * 	sensor_gnss.timestamp_position = msg.getMonotonicTimestamp().toUSec();
 	 * It stopped working when the time sync feature has been introduced, because it caused libuavcan
 	 * to use an independent time source (based on hardware TIM5) instead of HRT.
 	 * The proper solution is to be developed.
 	 */
-	report.timestamp = hrt_absolute_time();
+	sensor_gnss.timestamp = hrt_absolute_time();
 
-	report.latitude_deg         = msg.latitude_deg_1e8 / 1e8;
-	report.longitude_deg        = msg.longitude_deg_1e8 / 1e8;
-	report.altitude_msl_m       = msg.height_msl_mm / 1e3;
-	report.altitude_ellipsoid_m = msg.height_ellipsoid_mm / 1e3;
+	sensor_gnss.latitude           = msg.latitude_deg_1e8 / 1e8;
+	sensor_gnss.longitude          = msg.longitude_deg_1e8 / 1e8;
+	sensor_gnss.altitude_msl       = msg.height_msl_mm / 1e3;
+	sensor_gnss.altitude_ellipsoid = msg.height_ellipsoid_mm / 1e3;
 
 	if (valid_pos_cov) {
 		// Horizontal position uncertainty
 		const float horizontal_pos_variance = math::max(pos_cov[0], pos_cov[4]);
-		report.eph = (horizontal_pos_variance > 0) ? sqrtf(horizontal_pos_variance) : -1.0F;
+		sensor_gnss.eph = (horizontal_pos_variance > 0) ? sqrtf(horizontal_pos_variance) : -1.0F;
 
 		// Vertical position uncertainty
-		report.epv = (pos_cov[8] > 0) ? sqrtf(pos_cov[8]) : -1.0F;
+		sensor_gnss.epv = (pos_cov[8] > 0) ? sqrtf(pos_cov[8]) : -1.0F;
 
 	} else {
-		report.eph = -1.0F;
-		report.epv = -1.0F;
+		sensor_gnss.eph = -1.0F;
+		sensor_gnss.epv = -1.0F;
 	}
 
 	if (valid_vel_cov) {
-		report.s_variance_m_s = math::max(vel_cov[0], vel_cov[4], vel_cov[8]);
+		sensor_gnss.speed_accuracy = math::max(vel_cov[0], vel_cov[4], vel_cov[8]);
 
 		/* There is a nonlinear relationship between the velocity vector and the heading.
 		 * Use Jacobian to transform velocity covariance to heading covariance
 		 *
 		 * Nonlinear equation:
-		 * heading = atan2(vel_e_m_s, vel_n_m_s)
+		 * heading = atan2(vel_east, vel_north)
 		 * For math, see http://en.wikipedia.org/wiki/Atan2#Derivative
 		 *
 		 * To calculate the variance of heading from the variance of velocity,
@@ -372,87 +461,133 @@ void UavcanGnssBridge::process_fixx(const uavcan::ReceivedDataStructure<FixType>
 		float vel_e = msg.ned_velocity[1];
 		float vel_n_sq = vel_n * vel_n;
 		float vel_e_sq = vel_e * vel_e;
-		report.c_variance_rad =
+		sensor_gnss.course_accuracy =
 			(vel_e_sq * vel_cov[0] +
 			 -2 * vel_n * vel_e * vel_cov[1] +	// Covariance matrix is symmetric
 			 vel_n_sq * vel_cov[4]) / ((vel_n_sq + vel_e_sq) * (vel_n_sq + vel_e_sq));
 
 	} else {
-		report.s_variance_m_s = -1.0F;
-		report.c_variance_rad = -1.0F;
+		sensor_gnss.speed_accuracy = -1.0F;
+		sensor_gnss.course_accuracy = -1.0F;
 	}
 
-	report.fix_type = fix_type;
+	sensor_gnss.fix_type = fix_type;
 
-	report.vel_n_m_s = msg.ned_velocity[0];
-	report.vel_e_m_s = msg.ned_velocity[1];
-	report.vel_d_m_s = msg.ned_velocity[2];
-	report.vel_m_s = sqrtf(report.vel_n_m_s * report.vel_n_m_s +
-			       report.vel_e_m_s * report.vel_e_m_s +
-			       report.vel_d_m_s * report.vel_d_m_s);
-	report.cog_rad = atan2f(report.vel_e_m_s, report.vel_n_m_s);
-	report.vel_ned_valid = true;
+	sensor_gnss.vel_north = msg.ned_velocity[0];
+	sensor_gnss.vel_east = msg.ned_velocity[1];
+	sensor_gnss.vel_down = msg.ned_velocity[2];
+	sensor_gnss.ground_speed = matrix::Vector3f(msg.ned_velocity[0], msg.ned_velocity[1], msg.ned_velocity[2]).norm();
+	sensor_gnss.course = atan2f(sensor_gnss.vel_east, sensor_gnss.vel_north);
+	sensor_gnss.vel_ned_valid = true;
 
-	report.timestamp_time_relative = 0;
+	sensor_gnss.timestamp_time_relative = 0;
 
 	const uint64_t gnss_ts_usec = uavcan::UtcTime(msg.gnss_timestamp).toUSec();
 
-	switch (msg.gnss_time_standard) {
-	case FixType::GNSS_TIME_STANDARD_UTC:
-		report.time_utc_usec = gnss_ts_usec;
-		break;
+	sensor_gnss.time_utc_usec = gnss_time_to_utc_usec(msg);
 
-	case FixType::GNSS_TIME_STANDARD_GPS:
-		if (msg.num_leap_seconds > 0) {
-			report.time_utc_usec = gnss_ts_usec - msg.num_leap_seconds + 9;
+	// Recover the navigation epoch in HRT: map msg.timestamp (node send UTC)
+	// into HRT, then subtract (msg.timestamp - msg.gnss_timestamp), which is
+	// the node-measured receiver processing delay. Nodes that leave
+	// msg.timestamp unset or on a non-UTC timebase fail the guard and fall
+	// through to the SENS_GNSS*_DELAY path in VehicleGPSPosition.
+	const uint64_t msg_ts_usec = uavcan::UtcTime(msg.timestamp).toUSec();
+
+	// Sanity-bound the node-measured processing delay before it drives the clock
+	// estimator: a remote UTC discontinuity (leap second, receiver glitch) must
+	// not pin the offset low for the rest of the flight. Implausible values fall
+	// through to the SENS_GNSS*_DELAY path.
+	static constexpr uint64_t kMaxProcessingDelayUs = 500'000;
+
+	if (msg_ts_usec > gnss_ts_usec && gnss_ts_usec > 0
+	    && (msg_ts_usec - gnss_ts_usec) < kMaxProcessingDelayUs) {
+		const int node_id = msg.getSrcNodeID().get();
+		ClockOffsetEstimator *estimator = nullptr;
+
+		for (auto &slot : _clock_estimator_slots) {
+			if (slot.node_id == node_id) {
+				estimator = &slot.estimator;
+				break;
+			}
 		}
 
-		break;
-
-	case FixType::GNSS_TIME_STANDARD_TAI:
-		if (msg.num_leap_seconds > 0) {
-			report.time_utc_usec = gnss_ts_usec - msg.num_leap_seconds - 10;
+		if (estimator == nullptr) {
+			for (auto &slot : _clock_estimator_slots) {
+				if (slot.node_id < 0) {
+					slot.node_id = node_id;
+					estimator = &slot.estimator;
+					break;
+				}
+			}
 		}
 
-		break;
+		if (estimator != nullptr) {
+			const hrt_abstime send_hrt = estimator->toLocal(msg_ts_usec, sensor_gnss.timestamp);
 
-	default:
-		break;
+			if (send_hrt > 0) {
+				const int64_t processing_us = static_cast<int64_t>(msg_ts_usec - gnss_ts_usec);
+				const int64_t pvt_hrt = static_cast<int64_t>(send_hrt) - processing_us;
+
+				if (pvt_hrt > 0 && pvt_hrt < static_cast<int64_t>(sensor_gnss.timestamp)) {
+					sensor_gnss.timestamp_sample = static_cast<hrt_abstime>(pvt_hrt);
+				}
+			}
+		}
 	}
 
 	// If we haven't already done so, set the system clock using GPS data
-	if (valid_pos_cov && !_system_clock_set) {
-		timespec ts{};
+	if (sensor_gnss.time_utc_usec != 0 && (fix_type >= sensor_gnss_s::FIX_TYPE_2D) && !_system_clock_set) {
+		int32_t sys_time_src = 0;
+		param_get(param_find("SYS_TIME_SRC"), &sys_time_src);
 
-		// get the whole microseconds
-		ts.tv_sec = report.time_utc_usec / 1000000ULL;
+		if (sys_time_src & SYS_TIME_SRC_GPS) {
+			timespec ts{};
 
-		// get the remainder microseconds and convert to nanoseconds
-		ts.tv_nsec = (report.time_utc_usec % 1000000ULL) * 1000;
+			// get the whole microseconds
+			ts.tv_sec = sensor_gnss.time_utc_usec / 1000000ULL;
 
-		px4_clock_settime(CLOCK_REALTIME, &ts);
+			// get the remainder microseconds and convert to nanoseconds
+			ts.tv_nsec = (sensor_gnss.time_utc_usec % 1000000ULL) * 1000;
+
+			px4_clock_settime(CLOCK_REALTIME, &ts);
+		}
 
 		_system_clock_set = true;
 	}
 
-	report.satellites_used = msg.sats_used;
+	sensor_gnss.satellites_used = msg.sats_used;
 
 	if (hrt_elapsed_time(&_last_gnss_auxiliary_timestamp) < 2_s) {
-		report.hdop = _last_gnss_auxiliary_hdop;
-		report.vdop = _last_gnss_auxiliary_vdop;
+		sensor_gnss.hdop = _last_gnss_auxiliary_hdop;
+		sensor_gnss.vdop = _last_gnss_auxiliary_vdop;
 
 	} else {
 		// Using PDOP for HDOP and VDOP
 		// Relevant discussion: https://github.com/PX4/Firmware/issues/5153
-		report.hdop = msg.pdop;
-		report.vdop = msg.pdop;
+		sensor_gnss.hdop = msg.pdop;
+		sensor_gnss.vdop = msg.pdop;
 	}
 
-	report.heading = heading;
-	report.heading_offset = heading_offset;
-	report.heading_accuracy = heading_accuracy;
+	sensor_gnss.noise = noise_per_ms;
+	sensor_gnss.jamming_indicator = jamming_indicator;
+	sensor_gnss.jamming_state = jamming_state;
+	sensor_gnss.spoofing_state = spoofing_state;
 
-	publish(msg.getSrcNodeID().get(), &report);
+	sensor_gnss.selected_rtcm_instance = _selected_rtcm_instance;
+	sensor_gnss.rtcm_injection_rate = _rtcm_injection_rate;
+
+	_failure_config.update();
+
+	const int node_id = msg.getSrcNodeID().get();
+	const int8_t channel = get_channel_index_for_node(node_id);
+	const int instance = get_orb_instance_for_node(node_id);
+
+	if (channel >= 0 && instance >= 0
+	    && !failure_injection::process_gnss(_failure_config, instance, sensor_gnss, _stuck[channel])) {
+		return;
+	}
+
+	publish(msg.getSrcNodeID().get(), &sensor_gnss);
 }
 
 void UavcanGnssBridge::update()
@@ -460,68 +595,105 @@ void UavcanGnssBridge::update()
 	handleInjectDataTopic();
 }
 
-// Partially taken from src/drivers/gps/gps.cpp
-// This listens on the gps_inject_data uORB topic for RTCM data
-// sent from a GCS (usually over MAVLINK GPS_RTCM_DATA).
-// Forwarding this data to the UAVCAN bus enables DGPS/RTK GPS
-// to work.
-void UavcanGnssBridge::handleInjectDataTopic()
+// Drains rtcm_corrections (fixed-base RTCM from a GCS over MAVLink, or CAN nodes) to
+// uavcan::RTCMStream. Several sources may be active (one uORB instance each); switch to a
+// different instance if the selected one goes stale.
+void UavcanGnssBridge::drainRtcmCorrections()
 {
-	// We don't want to call copy again further down if we have already done a
-	// copy in the selection process.
+	const hrt_abstime now = hrt_absolute_time();
+
 	bool already_copied = false;
-	gps_inject_data_s msg;
+	rtcm_data_s msg;
 
-	// If there has not been a valid RTCM message for a while, try to switch to a different RTCM link
-	if ((hrt_absolute_time() - _last_rtcm_injection_time) > 5_s) {
-
-		for (int instance = 0; instance < _orb_inject_data_sub.size(); instance++) {
-			const bool exists = _orb_inject_data_sub[instance].advertised();
-
-			if (exists) {
-				if (_orb_inject_data_sub[instance].copy(&msg)) {
-					if ((hrt_absolute_time() - msg.timestamp) < 5_s) {
-						// Remember that we already did a copy on this instance.
-						already_copied = true;
-						_selected_rtcm_instance = instance;
-						break;
-					}
+	if (now > _last_rtcm_injection_time + 5_s) {
+		for (int instance = 0; instance < _rtcm_corrections_sub.size(); instance++) {
+			if (_rtcm_corrections_sub[instance].advertised() && _rtcm_corrections_sub[instance].copy(&msg)) {
+				if (now < msg.timestamp + 5_s) {
+					already_copied = true;
+					_selected_rtcm_instance = instance;
+					break;
 				}
 			}
 		}
 	}
 
-	bool updated = already_copied;
-
-	// Limit maximum number of GPS injections to 8 since usually
-	// GPS injections should consist of 1-4 packets (GPS, Glonass, BeiDou, Galileo).
-	// Looking at 8 packets thus guarantees, that at least a full injection
-	// data set is evaluated.
-	// Moving Base requires a higher rate, so we allow up to 8 packets.
-	const size_t max_num_injections = gps_inject_data_s::ORB_QUEUE_LENGTH;
+	bool have_msg = already_copied;
 	size_t num_injections = 0;
 
-	do {
-		if (updated) {
-			num_injections++;
+	// Budget checked before reading, never after: a message taken off the queue
+	// and left behind is gone.
+	while (num_injections < rtcm_data_s::ORB_QUEUE_LENGTH) {
+		if (!have_msg) {
+			auto &sub = _rtcm_corrections_sub[_selected_rtcm_instance];
+			const unsigned last_generation = sub.get_last_generation();
 
-			// Write the message to the gps device. Note that the message could be fragmented.
-			// But as we don't write anywhere else to the device during operation, we don't
-			// need to assemble the message first.
-			if (_publish_rtcm_stream) {
-				PublishRTCMStream(msg.data, msg.len);
+			if (!sub.update(&msg)) {
+				break;
 			}
 
-			if (_publish_moving_baseline_data) {
-				PublishMovingBaselineData(msg.data, msg.len);
+			if (sub.get_last_generation() != last_generation + 1) {
+				PX4_WARN("%s lost, generation %u -> %u", sub.get_topic()->o_name,
+					 last_generation, sub.get_last_generation());
 			}
-
-			_last_rtcm_injection_time = hrt_absolute_time();
 		}
 
-		updated = _orb_inject_data_sub[_selected_rtcm_instance].update(&msg);
+		have_msg = false;
+		num_injections++;
+		// uXRCE-DDS passes the publisher's len through unchecked
+		PublishRTCMStream(msg.data, math::min<size_t>(msg.len, sizeof(msg.data)));
+		_rtcm_injection_rate_message_count++;
+		_last_rtcm_injection_time = hrt_absolute_time();
+	}
+}
 
-	} while (updated && num_injections < max_num_injections);
+// Drains rtcm_moving_baseline (moving-base RTCM 4072 from a peer GPS) to
+// ardupilot::MovingBaselineData. Single publisher (instance 0), so no stale-link selection.
+void UavcanGnssBridge::drainMovingBaseline()
+{
+	rtcm_data_s msg;
+	size_t num_injections = 0;
+
+	while (num_injections < rtcm_data_s::ORB_QUEUE_LENGTH) {
+		const unsigned last_generation = _rtcm_moving_baseline_sub.get_last_generation();
+
+		if (!_rtcm_moving_baseline_sub.update(&msg)) {
+			break;
+		}
+
+		num_injections++;
+
+		if (_rtcm_moving_baseline_sub.get_last_generation() != last_generation + 1) {
+			PX4_WARN("%s lost, generation %u -> %u", _rtcm_moving_baseline_sub.get_topic()->o_name,
+				 last_generation, _rtcm_moving_baseline_sub.get_last_generation());
+		}
+
+		PublishMovingBaselineData(msg.data, math::min<size_t>(msg.len, sizeof(msg.data)));
+	}
+}
+
+// The two RTCM streams use separate CAN publishers: fixed-base corrections go to
+// uavcan::RTCMStream and moving-baseline RTCM to ardupilot::MovingBaselineData, so corrections
+// are never mirrored onto the moving-baseline message.
+void UavcanGnssBridge::handleInjectDataTopic()
+{
+	const hrt_abstime now = hrt_absolute_time();
+
+	// Measure the fixed-base corrections injection rate every 5 seconds (moving-baseline forwarding
+	// is tracked separately via _moving_baseline_data_pub_perf, so it is excluded here).
+	if (now > _last_rate_measurement + 5_s) {
+		float dt = (now - _last_rate_measurement) / 1e6f;
+		_rtcm_injection_rate = _rtcm_injection_rate_message_count / dt;
+		_last_rate_measurement = now;
+		_rtcm_injection_rate_message_count = 0;
+	}
+
+	if (_publish_rtcm_stream) {
+		drainRtcmCorrections();
+	}
+
+	if (_publish_moving_baseline_data) {
+		drainMovingBaseline();
+	}
 }
 
 bool UavcanGnssBridge::PublishRTCMStream(const uint8_t *const data, const size_t data_len)
@@ -548,6 +720,13 @@ bool UavcanGnssBridge::PublishRTCMStream(const uint8_t *const data, const size_t
 
 		result = _pub_rtcm_stream.broadcast(msg) >= 0;
 		perf_count(_rtcm_stream_pub_perf);
+
+		if (!result) {
+			// TX queue / pool exhaustion drops the rest of this message silently -
+			// the receiver-side framer sees a partial frame and fails its CRC.
+			perf_count(_rtcm_stream_pub_failed_perf);
+		}
+
 		msg.data.clear();
 	}
 
@@ -576,6 +755,11 @@ bool UavcanGnssBridge::PublishMovingBaselineData(const uint8_t *data, size_t dat
 
 		result = _pub_moving_baseline_data.broadcast(msg) >= 0;
 		perf_count(_moving_baseline_data_pub_perf);
+
+		if (!result) {
+			perf_count(_moving_baseline_data_pub_failed_perf);
+		}
+
 		msg.data.clear();
 	}
 
@@ -586,5 +770,8 @@ void UavcanGnssBridge::print_status() const
 {
 	UavcanSensorBridgeBase::print_status();
 	perf_print_counter(_rtcm_stream_pub_perf);
+	perf_print_counter(_rtcm_stream_pub_failed_perf);
 	perf_print_counter(_moving_baseline_data_pub_perf);
+	perf_print_counter(_moving_baseline_data_pub_failed_perf);
+	perf_print_counter(_moving_baseline_data_sub_perf);
 }

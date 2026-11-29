@@ -80,7 +80,7 @@
 // RESET    finalise flash programming, reset chip and starts application
 //
 
-#define BL_PROTOCOL_VERSION         5   // The revision of the bootloader protocol
+#define BL_PROTOCOL_REVISION        5   // The revision of the bootloader protocol
 //* Next revision needs to update
 
 // protocol bytes
@@ -104,16 +104,23 @@
 #define PROTO_GET_OTP               0x2a    // read a byte from OTP at the given address
 #define PROTO_GET_SN                0x2b    // read a word from UDID area ( Serial)  at the given address
 #define PROTO_GET_CHIP              0x2c    // read chip version (MCU IDCODE)
-#define PROTO_SET_DELAY             0x2d    // set minimum boot delay
+#define PROTO_SET_DELAY             0x2d    // set boot delay (deprecated; always NACKed)
 #define PROTO_GET_CHIP_DES          0x2e    // read chip version In ASCII
+#define PROTO_GET_VERSION           0x2f    // read version
 #define PROTO_BOOT                  0x30    // boot the application
 #define PROTO_DEBUG                 0x31    // emit debug information - format not defined
 #define PROTO_SET_BAUD              0x33    // set baud rate on uart
+#define PROTO_VERIFY_SIG            0x39    // verify the signature of the programmed image
 
-#define PROTO_RESERVED_0X36         0x36  // Reserved
-#define PROTO_RESERVED_0X37         0x37  // Reserved
+// Reserved for external flash programming
+// #define PROTO_EXTF_ERASE         0x34  // Erase sectors from external flash
+// #define PROTO_EXTF_PROG_MULTI    0x35  // write bytes at external flash program address and increment
+// #define PROTO_EXTF_READ_MULTI    0x36  // read bytes at address and increment
+// #define PROTO_EXTF_GET_CRC       0x37  // compute & return a CRC of data in external flash
+
 #define PROTO_RESERVED_0X38         0x38  // Reserved
 #define PROTO_RESERVED_0X39         0x39  // Reserved
+#define PROTO_CHIP_FULL_ERASE       0x40  // Full erase, without any flash wear optimization
 
 #define PROTO_PROG_MULTI_MAX        64  // maximum PROG_MULTI size
 #define PROTO_READ_MULTI_MAX        255 // size of the size field
@@ -125,13 +132,6 @@
 #define PROTO_DEVICE_FW_SIZE        4 // size of flashable area
 #define PROTO_DEVICE_VEC_AREA       5 // contents of reserved vectors 7-10
 
-#define STATE_PROTO_OK              0x10    // INSYNC/OK      - 'ok' response
-#define STATE_PROTO_FAILED          0x11    // INSYNC/FAILED  - 'fail' response
-#define STATE_PROTO_INVALID         0x13  // INSYNC/INVALID - 'invalid' response for bad commands
-#define STATE_PROTO_BAD_SILICON_REV 0x14  // On the F4 series there is an issue with < Rev 3 silicon
-#define STATE_PROTO_RESERVED_0X15   0x15  // Reserved
-
-
 // State
 #define STATE_PROTO_GET_SYNC        0x1     // Have Seen NOP for re-establishing sync
 #define STATE_PROTO_GET_DEVICE      0x2     // Have Seen get device ID bytes
@@ -142,7 +142,8 @@
 #define STATE_PROTO_GET_SN          0x40    // Have Seen read a word from UDID area ( Serial)  at the given address
 #define STATE_PROTO_GET_CHIP        0x80    // Have Seen read chip version (MCU IDCODE)
 #define STATE_PROTO_GET_CHIP_DES    0x100   // Have Seen read chip version In ASCII
-#define STATE_PROTO_BOOT            0x200   // Have Seen boot the application
+#define STATE_PROTO_GET_VERSION     0x200   // Have Seen get version
+#define STATE_PROTO_BOOT            0x400   // Have Seen boot the application
 
 #if defined(TARGET_HW_PX4_PIO_V1)
 #define STATE_ALLOWS_ERASE        (STATE_PROTO_GET_SYNC)
@@ -153,9 +154,51 @@
 #define STATE_ALLOWS_REBOOT       (STATE_ALLOWS_ERASE|STATE_PROTO_PROG_MULTI|STATE_PROTO_GET_CRC)
 #  define SET_BL_STATE(s) bl_state |= (s)
 #endif
+#define STATE_ALLOWS_BOOTLOADER   (STATE_PROTO_GET_SYNC|STATE_PROTO_GET_DEVICE)
 
 static uint8_t bl_type;
 static uint8_t last_input;
+
+#ifdef BOOTLOADER_USE_TOC
+
+/* Address where the TOC is being searched from and the maximum lenght. */
+static const uint8_t *_toc_buf;
+static size_t         _toc_buf_len;
+
+static inline void toc_buf_init_default(void)
+{
+	if (_toc_buf_len == 0) {
+		_toc_buf     = (const uint8_t *)APP_LOAD_ADDRESS;
+		_toc_buf_len = BOARD_FLASH_SIZE;
+	}
+}
+
+void bl_set_toc_buffer(const void *buf, size_t len)
+{
+	_toc_buf     = (const uint8_t *)buf;
+	_toc_buf_len = len;
+}
+
+/* Copy a TOC entry payload from `src` to `dst`. Default is plain memcpy.
+ * Override this in hw_config.h in case other functionality is needed. For example if
+ * the data needs to be loaded from a non-memory mapped media such as eMMC/SD card.
+ */
+#ifndef BL_TOC_ENTRY_COPY
+#  define BL_TOC_ENTRY_COPY(dst, src, len) (memcpy((dst), (src), (len)), 0)
+#endif
+#endif
+
+int get_version(int n, uint8_t *version_str)
+{
+	int len = strlen(BOOTLOADER_VERSION);
+
+	if (len > n) {
+		len = n;
+	}
+
+	strncpy((char *)version_str, BOOTLOADER_VERSION, n);
+	return len;
+}
 
 inline void cinit(void *config, uint8_t interface)
 {
@@ -257,7 +300,7 @@ inline void cout(uint8_t *buf, unsigned len)
 
 #endif
 
-static const uint32_t bl_proto_rev = BL_PROTOCOL_VERSION; // value returned by PROTO_DEVICE_BL_REV
+static const uint32_t bl_proto_rev = BL_PROTOCOL_REVISION; // value returned by PROTO_DEVICE_BL_REV
 
 static unsigned head, tail;
 static uint8_t rx_buf[256] USB_DATA_ALIGN;
@@ -294,7 +337,7 @@ void
 jump_to_app()
 {
 	const uint32_t *app_base = (const uint32_t *)APP_LOAD_ADDRESS;
-	const uint32_t *vec_base = (const uint32_t *)app_base + APP_VECTOR_OFFSET;
+	const uint32_t *vec_base = (const uint32_t *)((const uint32_t)app_base + APP_VECTOR_OFFSET);
 
 	/*
 	 * We refuse to program the first word of the app until the upload is marked
@@ -318,39 +361,68 @@ jump_to_app()
 	app_base = (const uint32_t *)0;
 	vec_base = (const uint32_t *)0;
 
+	toc_buf_init_default();
+
 	/* TOC not found or empty, stay in btl */
-	if (!find_toc(&toc_entries, &len)) {
+	if (!find_toc(_toc_buf, _toc_buf_len,
+		      &toc_entries, &len)) {
 		return;
 	}
 
 	/* Verify the first entry, containing the TOC itself */
-	if (!verify_app(0, toc_entries)) {
+	if (!verify_app(0, toc_entries, _toc_buf)) {
 		/* Image verification failed, stay in btl */
 		return;
 	}
 
-	/* TOC is verified, loop through all the apps and perform crypto ops */
+	/* TOC is verified, loop through all the apps and perform crypto ops.
+	 *
+	 * Two passes are required because a payload's signature is itself
+	 * a TOC entry (typically listed *after* the payload it signs) that
+	 * may need COPY-staging from external media before verify_app() can
+	 * hash it. A single forward pass would try to verify the payload
+	 * before its signature entry has been streamed in.
+	 *
+	 * Pass 1: COPY every TOC_FLAG1_COPY entry to its ->target. For
+	 *         classic XIP boards this is a memcpy (or a no-op if target
+	 *         == start); for boards that stream from external storage
+	 *         it materializes both payloads and signature blocks.
+	 *
+	 * Pass 2: CHECK_SIGNATURE -> DECRYPT -> BOOT/VTORS, in that order,
+	 *         so signatures are checked against the just-loaded bytes,
+	 *         we never operate on unauthenticated ciphertext, and a
+	 *         failed verify cannot hand off control.
+	 */
+
+	/* Pass 1: stage all COPY entries. */
 	for (i = 0; i < len; i++) {
-		/* Verify app, if needed. i == 0 is already verified */
+		if (toc_entries[i].flags1 & TOC_FLAG1_COPY) {
+			const size_t copy_len = (uintptr_t)toc_entries[i].end -
+						(uintptr_t)toc_entries[i].start;
+			(void)BL_TOC_ENTRY_COPY(toc_entries[i].target,
+						toc_entries[i].start, copy_len);
+		}
+	}
+
+	/* Pass 2: verify, decrypt, and pick boot/vtors targets. */
+	for (i = 0; i < len; i++) {
+		/* Verify app, if needed. i == 0 is already verified.
+		 * At this point any COPY entries (including signature
+		 * entries) have been staged to their target addresses, so
+		 * toc_entry_image_addr() returns those absolute pointers and
+		 * the base_addr argument is unused. */
 		if (i != 0 &&
 		    toc_entries[i].flags1 & TOC_FLAG1_CHECK_SIGNATURE &&
-		    !verify_app(i, toc_entries)) {
+		    !verify_app(i, toc_entries, NULL)) {
 			/* Signature check failed, don't process this app */
 			continue;
 		}
 
 		/* Check if this app needs decryption */
 		if (toc_entries[i].flags1 & TOC_FLAG1_DECRYPT &&
-		    !decrypt_app(i, toc_entries)) {
+		    !decrypt_app(i, toc_entries, NULL)) {
 			/* Decryption / authenticated decryption failed, skip this app */
 			continue;
-		}
-
-		/* Check if this app needs to be copied to RAM */
-		if (toc_entries[i].flags1 & TOC_FLAG1_COPY) {
-			/* TOC is verified, so we assume that the addresses are good */
-			memcpy(toc_entries[i].target, toc_entries[i].start,
-			       (uintptr_t)toc_entries[i].end - (uintptr_t)toc_entries[i].start);
 		}
 
 		/* Check if this app is bootable, if so set the app_base */
@@ -371,7 +443,7 @@ jump_to_app()
 
 	if (vec_base == 0) {
 		/* No separate vectors block, vectors come along with the app */
-		vec_base = app_base;
+		vec_base = (const uint32_t *)((uintptr_t)app_base + APP_VECTOR_OFFSET);
 	}
 
 #else
@@ -617,6 +689,10 @@ bootloader(unsigned timeout)
 	/* (re)start the timer system */
 	arch_systic_init();
 
+#ifdef BOOTLOADER_USE_TOC
+	toc_buf_init_default();
+#endif
+
 	/* if we are working with a timeout, start it running */
 	if (timeout) {
 		timer[TIMER_BL_WAIT] = timeout;
@@ -648,6 +724,8 @@ bootloader(unsigned timeout)
 		} while (c < 0);
 
 		led_on(LED_ACTIVITY);
+
+		bool full_erase = false;
 
 		// handle the command byte
 		switch (c) {
@@ -728,6 +806,10 @@ bootloader(unsigned timeout)
 		// success reply: INSYNC/OK
 		// erase failure: INSYNC/FAILURE
 		//
+		case PROTO_CHIP_FULL_ERASE:
+			full_erase = true;
+
+		// Fallthrough
 		case PROTO_CHIP_ERASE:
 
 			/* expect EOC */
@@ -755,17 +837,18 @@ bootloader(unsigned timeout)
 			arch_flash_unlock();
 
 			for (int i = 0; flash_func_sector_size(i) != 0; i++) {
-				flash_func_erase_sector(i);
+				flash_func_erase_sector(i, full_erase);
 			}
 
 			// disable the LED while verifying the erase
 			led_set(LED_OFF);
 
 			// verify the erase
-			for (address = 0; address < board_info.fw_size; address += 4)
+			for (address = 0; address < board_info.fw_size; address += 4) {
 				if (flash_func_read_word(address) != 0xffffffff) {
 					goto cmd_fail;
 				}
+			}
 
 			address = 0;
 			SET_BL_STATE(STATE_PROTO_CHIP_ERASE);
@@ -965,7 +1048,7 @@ bootloader(unsigned timeout)
 		// read the chip  description
 		//
 		// command:     GET_CHIP_DES/EOC
-		// reply:     <value:4>/INSYNC/OK
+		// reply:     <length:4><buffer...>/INSYNC/OK
 		case PROTO_GET_CHIP_DES: {
 				uint8_t buffer[MAX_DES_LENGTH];
 				unsigned len = MAX_DES_LENGTH;
@@ -982,47 +1065,101 @@ bootloader(unsigned timeout)
 			}
 			break;
 
-#ifdef BOOT_DELAY_ADDRESS
-
-		case PROTO_SET_DELAY: {
-				/*
-				  Allow for the bootloader to setup a
-				  boot delay signature which tells the
-				  board to delay for at least a
-				  specified number of seconds on boot.
-				 */
-				int v = cin_wait(100);
-
-				if (v < 0) {
-					goto cmd_bad;
-				}
-
-				uint8_t boot_delay = v & 0xFF;
-
-				if (boot_delay > BOOT_DELAY_MAX) {
-					goto cmd_bad;
-				}
+		// read the bootloader version (not to be confused with protocol revision)
+		//
+		// command:     GET_VERSION/EOC
+		// reply:     <length:4><buffer...>/INSYNC/OK
+		case PROTO_GET_VERSION: {
+				uint8_t buffer[MAX_VERSION_LENGTH];
 
 				// expect EOC
 				if (!wait_for_eoc(2)) {
 					goto cmd_bad;
 				}
 
-				uint32_t sig1 = flash_func_read_word(BOOT_DELAY_ADDRESS);
-				uint32_t sig2 = flash_func_read_word(BOOT_DELAY_ADDRESS + 4);
+				int len = get_version(sizeof(buffer), buffer);
+				cout_word(len);
+				cout(buffer, len);
+				SET_BL_STATE(STATE_PROTO_GET_VERSION);
+			}
+			break;
 
-				if (sig1 != BOOT_DELAY_SIGNATURE1 ||
-				    sig2 != BOOT_DELAY_SIGNATURE2) {
-					goto cmd_bad;
-				}
+		case PROTO_SET_DELAY:
+			/*
+			 * Boot delay used to let the bootloader pause before
+			 * starting the app by writing a signature next to the
+			 * vector table. It never worked correctly on modern
+			 * FMUs (signature was placed past where the bootloader
+			 * looked, H7 flash granularity prevented single-word
+			 * writes, and the flash cache never flushed the write),
+			 * so it has been removed. NACK so a client that still
+			 * sends it gets a clear rejection instead of silent
+			 * fake success.
+			 */
+			goto cmd_bad;
 
-				uint32_t value = (BOOT_DELAY_SIGNATURE1 & 0xFFFFFF00) | boot_delay;
-				flash_func_write_word(BOOT_DELAY_ADDRESS, value);
+#ifdef BOOTLOADER_USE_SECURITY
 
-				if (flash_func_read_word(BOOT_DELAY_ADDRESS) != value) {
+		// verify the signature of the programmed image
+		//
+		// command:     VERIFY_SIG/EOC
+		// reply:     INSYNC/OK         if image verifies
+		// reply:     INSYNC/FAILED     if TOC is missing or signature check fails
+		//
+		// A bootloader built without BOOTLOADER_USE_SECURITY has no VERIFY_SIG
+		// case at all, so the opcode falls through to the default handler and
+		// is rejected like any other unknown command (INSYNC/INVALID). That
+		// keeps a non-secure bootloader byte-for-byte equivalent to an older
+		// one for this opcode, so the uploader's unconditional probe never
+		// disturbs the command stream before BOOT.
+		case PROTO_VERIFY_SIG:
+#	ifndef BOOTLOADER_SKIP_VERIFY_SIG
+			if (!wait_for_eoc(2)) {
+				goto cmd_bad;
+			}
+
+			/* Only accept VERIFY_SIG at the same point in the upload
+			 * state machine where we would accept BOOT — i.e. after
+			 * PROG_MULTI + GET_CRC have been issued in the right order.
+			 */
+			if (first_word != 0xffffffff && (bl_state & STATE_ALLOWS_REBOOT) != STATE_ALLOWS_REBOOT) {
+				goto cmd_bad;
+			}
+
+			/* During PROG_MULTI the first word of the app was held in a
+			 * RAM variable instead of written to flash, to prevent a
+			 * partial upload from becoming bootable. Signature
+			 * verification has to hash the actual image, so we have to
+			 * commit that word to flash first. This mirrors the first
+			 * half of the BOOT handler below.
+			 */
+			if (first_word != 0xffffffff) {
+				flash_func_write_word(APP_VECTOR_OFFSET, first_word);
+
+				if (flash_func_read_word(APP_VECTOR_OFFSET) != first_word) {
 					goto cmd_fail;
 				}
+
+				first_word = 0xffffffff;
 			}
+
+			{
+				const image_toc_entry_t *toc_entries;
+				uint8_t toc_len;
+
+				crypto_init();
+
+				if (!find_toc(_toc_buf, _toc_buf_len,
+					      &toc_entries, &toc_len) ||
+				    !verify_app(0, toc_entries, _toc_buf)) {
+					crypto_deinit();
+					goto cmd_fail;
+				}
+
+				crypto_deinit();
+			}
+
+#	endif //BOOTLOADER_SKIP_VERIFY_SIG
 			break;
 #endif
 
@@ -1069,9 +1206,10 @@ bootloader(unsigned timeout)
 			continue;
 		}
 
-		// we got a command worth syncing, so kill the timeout because
-		// we are probably talking to the uploader
-		timeout = 0;
+		// We got a sync command as well as a get_device command, we are very likely talking to the uploader.
+		if ((bl_state & STATE_ALLOWS_BOOTLOADER) == STATE_ALLOWS_BOOTLOADER) {
+			timeout = 0;
+		}
 
 		// Set the bootloader port based on the port from which we received the first valid command
 		if (bl_type == NONE) {

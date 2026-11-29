@@ -41,15 +41,14 @@
 
 using namespace matrix;
 
+ModuleBase::Descriptor MulticopterPositionControl::desc{task_spawn, custom_command, print_usage};
+
 MulticopterPositionControl::MulticopterPositionControl(bool vtol) :
-	SuperBlock(nullptr, "MPC"),
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers),
-	_vehicle_attitude_setpoint_pub(vtol ? ORB_ID(mc_virtual_attitude_setpoint) : ORB_ID(vehicle_attitude_setpoint)),
-	_vel_x_deriv(this, "VELD"),
-	_vel_y_deriv(this, "VELD"),
-	_vel_z_deriv(this, "VELD")
+	_vehicle_attitude_setpoint_pub(vtol ? ORB_ID(mc_virtual_attitude_setpoint) : ORB_ID(vehicle_attitude_setpoint))
 {
+	_sample_interval_s.update(0.01f); // 100 Hz default
 	parameters_update(true);
 	_tilt_limit_slew_rate.setSlewRate(.2f);
 	_takeoff_status_pub.advertise();
@@ -83,7 +82,36 @@ void MulticopterPositionControl::parameters_update(bool force)
 
 		// update parameters from storage
 		ModuleParams::updateParams();
-		SuperBlock::updateParams();
+
+		float sample_freq_hz = 1.f / _sample_interval_s.mean();
+
+		// velocity notch filter
+		if ((_param_mpc_vel_nf_frq.get() > 0.f) && (_param_mpc_vel_nf_bw.get() > 0.f)) {
+			_vel_xy_notch_filter.setParameters(sample_freq_hz, _param_mpc_vel_nf_frq.get(), _param_mpc_vel_nf_bw.get());
+			_vel_z_notch_filter.setParameters(sample_freq_hz, _param_mpc_vel_nf_frq.get(), _param_mpc_vel_nf_bw.get());
+
+		} else {
+			_vel_xy_notch_filter.disable();
+			_vel_z_notch_filter.disable();
+		}
+
+		// velocity xy/z low pass filter, unfiltered when the cutoff is not achievable
+		if (!((_param_mpc_vel_lp.get() > 0.f)
+		      && _vel_xy_lp_filter.setCutoffFreq(sample_freq_hz, _param_mpc_vel_lp.get())
+		      && _vel_z_lp_filter.setCutoffFreq(sample_freq_hz, _param_mpc_vel_lp.get()))) {
+			_vel_xy_lp_filter.setAlpha(1.f);
+			_vel_z_lp_filter.setAlpha(1.f);
+		}
+
+		// velocity derivative xy/z low pass filter, unfiltered when the cutoff is not achievable
+		if (!((_param_mpc_veld_lp.get() > 0.f)
+		      && _vel_deriv_xy_lp_filter.setCutoffFreq(sample_freq_hz, _param_mpc_veld_lp.get())
+		      && _vel_deriv_z_lp_filter.setCutoffFreq(sample_freq_hz, _param_mpc_veld_lp.get()))) {
+			_vel_deriv_xy_lp_filter.setAlpha(1.f);
+			_vel_deriv_z_lp_filter.setAlpha(1.f);
+		}
+
+
 
 		int num_changed = 0;
 
@@ -167,6 +195,17 @@ void MulticopterPositionControl::parameters_update(bool force)
 			Vector3f(_param_mpc_xy_vel_i_acc.get(), _param_mpc_xy_vel_i_acc.get(), _param_mpc_z_vel_i_acc.get()),
 			Vector3f(_param_mpc_xy_vel_d_acc.get(), _param_mpc_xy_vel_d_acc.get(), _param_mpc_z_vel_d_acc.get()));
 		_control.setHorizontalThrustMargin(_param_mpc_thr_xy_marg.get());
+		_goto_control.setParamMpcAccHor(_param_mpc_acc_hor.get());
+		_goto_control.setParamMpcAccDownMax(_param_mpc_acc_down_max.get());
+		_goto_control.setParamMpcAccUpMax(_param_mpc_acc_up_max.get());
+		_goto_control.setParamMpcJerkAuto(_param_mpc_jerk_auto.get());
+		_goto_control.setParamMpcXyCruise(_param_mpc_xy_cruise.get());
+		_goto_control.setParamMpcXyErrMax(_param_mpc_xy_err_max.get());
+		_goto_control.setParamMpcXyVelMax(_param_mpc_xy_vel_max.get());
+		_goto_control.setParamMpcYawrautoMax(_param_mpc_yawrauto_max.get());
+		_goto_control.setParamMpcYawrautoAcc(_param_mpc_yawrauto_acc.get());
+		_goto_control.setParamMpcZVAutoDn(_param_mpc_z_v_auto_dn.get());
+		_goto_control.setParamMpcZVAutoUp(_param_mpc_z_v_auto_up.get());
 
 		// Check that the design parameters are inside the absolute maximum constraints
 		if (_param_mpc_xy_cruise.get() > _param_mpc_xy_vel_max.get()) {
@@ -248,7 +287,7 @@ void MulticopterPositionControl::parameters_update(bool force)
 					    "Hover thrust has been constrained by min/max thrust", _param_mpc_thr_hover.get());
 		}
 
-		if (!_param_mpc_use_hte.get() || !_hover_thrust_initialized) {
+		if (!_hover_thrust_initialized) {
 			_control.setHoverThrust(_param_mpc_thr_hover.get());
 			_hover_thrust_initialized = true;
 		}
@@ -264,7 +303,7 @@ void MulticopterPositionControl::parameters_update(bool force)
 }
 
 PositionControlStates MulticopterPositionControl::set_vehicle_states(const vehicle_local_position_s
-		&vehicle_local_position)
+		&vehicle_local_position, const float dt_s)
 {
 	PositionControlStates states;
 
@@ -288,29 +327,42 @@ PositionControlStates MulticopterPositionControl::set_vehicle_states(const vehic
 	const Vector2f velocity_xy(vehicle_local_position.vx, vehicle_local_position.vy);
 
 	if (vehicle_local_position.v_xy_valid && velocity_xy.isAllFinite()) {
-		states.velocity.xy() = velocity_xy;
-		states.acceleration(0) = _vel_x_deriv.update(velocity_xy(0));
-		states.acceleration(1) = _vel_y_deriv.update(velocity_xy(1));
+		const Vector2f vel_xy_prev = _vel_xy_lp_filter.getState();
+
+		// vel xy notch filter, then low pass filter
+		states.velocity.xy() = _vel_xy_lp_filter.update(_vel_xy_notch_filter.apply(velocity_xy));
+
+		// vel xy derivative low pass filter
+		states.acceleration.xy() = _vel_deriv_xy_lp_filter.update((_vel_xy_lp_filter.getState() - vel_xy_prev) / dt_s);
 
 	} else {
 		states.velocity(0) = states.velocity(1) = NAN;
 		states.acceleration(0) = states.acceleration(1) = NAN;
 
-		// reset derivatives to prevent acceleration spikes when regaining velocity
-		_vel_x_deriv.reset();
-		_vel_y_deriv.reset();
+		// reset filters to prevent acceleration spikes when regaining velocity
+		_vel_xy_lp_filter.reset({});
+		_vel_xy_notch_filter.reset();
+		_vel_deriv_xy_lp_filter.reset({});
 	}
 
 	if (PX4_ISFINITE(vehicle_local_position.vz) && vehicle_local_position.v_z_valid) {
-		states.velocity(2) = vehicle_local_position.vz;
-		states.acceleration(2) = _vel_z_deriv.update(states.velocity(2));
+
+		const float vel_z_prev = _vel_z_lp_filter.getState();
+
+		// vel z notch filter, then low pass filter
+		states.velocity(2) = _vel_z_lp_filter.update(_vel_z_notch_filter.apply(vehicle_local_position.vz));
+
+		// vel z derivative low pass filter
+		states.acceleration(2) = _vel_deriv_z_lp_filter.update((_vel_z_lp_filter.getState() - vel_z_prev) / dt_s);
 
 	} else {
 		states.velocity(2) = NAN;
 		states.acceleration(2) = NAN;
 
-		// reset derivative to prevent acceleration spikes when regaining velocity
-		_vel_z_deriv.reset();
+		// reset filters to prevent acceleration spikes when regaining velocity
+		_vel_z_lp_filter.reset({});
+		_vel_z_notch_filter.reset();
+		_vel_deriv_z_lp_filter.reset({});
 	}
 
 	states.yaw = vehicle_local_position.heading;
@@ -322,7 +374,7 @@ void MulticopterPositionControl::Run()
 {
 	if (should_exit()) {
 		_local_pos_sub.unregisterCallback();
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -339,81 +391,59 @@ void MulticopterPositionControl::Run()
 			math::constrain(((vehicle_local_position.timestamp_sample - _time_stamp_last_loop) * 1e-6f), 0.002f, 0.04f);
 		_time_stamp_last_loop = vehicle_local_position.timestamp_sample;
 
-		// set _dt in controllib Block for BlockDerivative
-		setDt(dt);
+		_sample_interval_s.update(dt);
 
 		if (_vehicle_control_mode_sub.updated()) {
-			const bool previous_position_control_enabled = _vehicle_control_mode.flag_multicopter_position_control_enabled;
+			const vehicle_control_mode_s previous = _vehicle_control_mode;
 
-			if (_vehicle_control_mode_sub.update(&_vehicle_control_mode)) {
-				if (!previous_position_control_enabled && _vehicle_control_mode.flag_multicopter_position_control_enabled) {
+			if (_vehicle_control_mode_sub.copy(&_vehicle_control_mode)) {
+				if (!previous.flag_multicopter_position_control_enabled && _vehicle_control_mode.flag_multicopter_position_control_enabled) {
 					_time_position_control_enabled = _vehicle_control_mode.timestamp;
 
-				} else if (previous_position_control_enabled && !_vehicle_control_mode.flag_multicopter_position_control_enabled) {
+				} else if (previous.flag_multicopter_position_control_enabled && !_vehicle_control_mode.flag_multicopter_position_control_enabled) {
 					// clear existing setpoint when controller is no longer active
 					_setpoint = PositionControl::empty_trajectory_setpoint;
+					_control.setInputSetpoint(_setpoint);
+				}
+
+				// Restart the decaying velocity limits when the controlled axes change e.g. altitude to position or VTOL back transition
+				if ((previous.flag_multicopter_position_control_enabled != _vehicle_control_mode.flag_multicopter_position_control_enabled)
+				    || (previous.flag_control_velocity_enabled != _vehicle_control_mode.flag_control_velocity_enabled)
+				    || (previous.flag_control_climb_rate_enabled != _vehicle_control_mode.flag_control_climb_rate_enabled)) {
+					_vel_limit_xy = NAN;
+					_vel_limit_up = NAN;
+					_vel_limit_down = NAN;
+					_time_vel_limit_reset = _vehicle_control_mode.timestamp;
 				}
 			}
 		}
 
 		_vehicle_land_detected_sub.update(&_vehicle_land_detected);
 
-		if (_param_mpc_use_hte.get()) {
+		if (_hover_thrust_estimate_sub.updated()) {
 			hover_thrust_estimate_s hte;
 
-			if (_hover_thrust_estimate_sub.update(&hte)) {
+			if (_hover_thrust_estimate_sub.copy(&hte)) {
 				if (hte.valid) {
 					_control.updateHoverThrust(hte.hover_thrust);
 				}
 			}
 		}
 
+		PositionControlStates states{set_vehicle_states(vehicle_local_position, dt)};
+
+		// If a goto setpoint is available this publishes a trajectory setpoint to go there
+		// If trajectory_setpoint is published elsewhere, do not use the goto setpoint
+		const bool goto_setpoint_enable = _vehicle_control_mode.flag_multicopter_position_control_enabled
+						  && !_trajectory_setpoint_sub.updated();
+
+		if (_goto_control.checkForSetpoint(vehicle_local_position.timestamp_sample, goto_setpoint_enable)) {
+			_goto_control.update(dt, states.position, states.velocity, states.acceleration, states.yaw);
+		}
+
 		_trajectory_setpoint_sub.update(&_setpoint);
 
-		// adjust existing (or older) setpoint with any EKF reset deltas
-		if ((_setpoint.timestamp != 0) && (_setpoint.timestamp < vehicle_local_position.timestamp)) {
-			if (vehicle_local_position.vxy_reset_counter != _vxy_reset_counter) {
-				_setpoint.velocity[0] += vehicle_local_position.delta_vxy[0];
-				_setpoint.velocity[1] += vehicle_local_position.delta_vxy[1];
-			}
-
-			if (vehicle_local_position.vz_reset_counter != _vz_reset_counter) {
-				_setpoint.velocity[2] += vehicle_local_position.delta_vz;
-			}
-
-			if (vehicle_local_position.xy_reset_counter != _xy_reset_counter) {
-				_setpoint.position[0] += vehicle_local_position.delta_xy[0];
-				_setpoint.position[1] += vehicle_local_position.delta_xy[1];
-			}
-
-			if (vehicle_local_position.z_reset_counter != _z_reset_counter) {
-				_setpoint.position[2] += vehicle_local_position.delta_z;
-			}
-
-			if (vehicle_local_position.heading_reset_counter != _heading_reset_counter) {
-				_setpoint.yaw = wrap_pi(_setpoint.yaw + vehicle_local_position.delta_heading);
-			}
-		}
-
-		if (vehicle_local_position.vxy_reset_counter != _vxy_reset_counter) {
-			_vel_x_deriv.reset();
-			_vel_y_deriv.reset();
-		}
-
-		if (vehicle_local_position.vz_reset_counter != _vz_reset_counter) {
-			_vel_z_deriv.reset();
-		}
-
-		// save latest reset counters
-		_vxy_reset_counter = vehicle_local_position.vxy_reset_counter;
-		_vz_reset_counter = vehicle_local_position.vz_reset_counter;
-		_xy_reset_counter = vehicle_local_position.xy_reset_counter;
-		_z_reset_counter = vehicle_local_position.z_reset_counter;
-		_heading_reset_counter = vehicle_local_position.heading_reset_counter;
-
-
-		PositionControlStates states{set_vehicle_states(vehicle_local_position)};
-
+		adjustSetpointForEKFResets(vehicle_local_position, _setpoint, _last_valid_setpoint);
 
 		if (_vehicle_control_mode.flag_multicopter_position_control_enabled) {
 			// set failsafe setpoint if there hasn't been a new
@@ -476,6 +506,10 @@ void MulticopterPositionControl::Run()
 			const bool flying                    = (_takeoff.getTakeoffState() >= TakeoffState::flight);
 			const bool flying_but_ground_contact = (flying && _vehicle_land_detected.ground_contact);
 
+			// Same condition as the [0, 0, 100] idle setpoint below: coupled, it points body_z down
+			// and limitTilt commands full tilt
+			_control.decoupleHorizontalAndVecticalAcceleration(_param_mpc_acc_decouple.get() || not_taken_off || flying_but_ground_contact);
+
 			if (!flying) {
 				_control.setHoverThrust(_param_mpc_thr_hover.get());
 			}
@@ -500,10 +534,8 @@ void MulticopterPositionControl::Run()
 						     ? _param_mpc_tiltmax_lnd.get() : _param_mpc_tiltmax_air.get();
 			_control.setTiltLimit(_tilt_limit_slew_rate.update(math::radians(tilt_limit_deg), dt));
 
-			const float speed_up = _takeoff.updateRamp(dt,
-					       PX4_ISFINITE(_vehicle_constraints.speed_up) ? _vehicle_constraints.speed_up : _param_mpc_z_vel_max_up.get());
-			const float speed_down = PX4_ISFINITE(_vehicle_constraints.speed_down) ? _vehicle_constraints.speed_down :
-						 _param_mpc_z_vel_max_dn.get();
+			const float speed_up = PX4_ISFINITE(_vehicle_constraints.speed_up) ? _vehicle_constraints.speed_up : _param_mpc_z_vel_max_up.get();
+			const float speed_down = PX4_ISFINITE(_vehicle_constraints.speed_down) ? _vehicle_constraints.speed_down : _param_mpc_z_vel_max_dn.get();
 
 			// Allow ramping from zero thrust on takeoff
 			const float minimum_thrust = flying ? _param_mpc_thr_min.get() : 0.f;
@@ -515,10 +547,34 @@ void MulticopterPositionControl::Run()
 				max_speed_xy = math::min(max_speed_xy, vehicle_local_position.vxy_max);
 			}
 
-			_control.setVelocityLimits(
-				max_speed_xy,
-				math::min(speed_up, _param_mpc_z_vel_max_up.get()), // takeoff ramp starts with negative velocity limit
-				math::max(speed_down, 0.f));
+			float limit_speed_up = math::min(speed_up, _param_mpc_z_vel_max_up.get());
+			float limit_speed_down = math::max(speed_down, 0.f);
+
+			// When changing mode flying faster than the limit, allow braking with a decaying limit to
+			// avoid a large velocity error from clamping alone driving the integrator against the brake.
+			// The limit starts at the measured speed, holds while the jerk limited braking builds up and then
+			// ramps down open loop, so it doesn't interfere with the brake but is guaranteed to reach the configured limit.
+			const auto decayingLimit = [&](float & ramp, float measured_speed, float limit) {
+				if (PX4_ISFINITE(ramp)) {
+					if (vehicle_local_position.timestamp_sample > _time_vel_limit_reset + 1_s) {
+						ramp = math::max(ramp - 5.f * dt, 0.f);
+					}
+
+				} else {
+					ramp = PX4_ISFINITE(measured_speed) ? math::max(measured_speed, 0.f) : 0.f;
+				}
+
+				return math::max(limit, ramp);
+			};
+
+			const Vector2f velocity_xy(states.velocity);
+			max_speed_xy = decayingLimit(_vel_limit_xy, velocity_xy.norm(), max_speed_xy);
+			limit_speed_up = decayingLimit(_vel_limit_up, -states.velocity(2), limit_speed_up);
+			limit_speed_down = decayingLimit(_vel_limit_down, states.velocity(2), limit_speed_down);
+
+			limit_speed_up = _takeoff.updateRamp(dt, limit_speed_up); // Takeoff ramp goes last to not be overridden
+
+			_control.setVelocityLimits(max_speed_xy, limit_speed_up, limit_speed_down);
 
 			_control.setInputSetpoint(_setpoint);
 
@@ -535,16 +591,41 @@ void MulticopterPositionControl::Run()
 				states.velocity(2) = vehicle_local_position.z_deriv * weighting + vehicle_local_position.vz * (1.f - weighting);
 			}
 
+			if ((!PX4_ISFINITE(_setpoint.velocity[0]) || !PX4_ISFINITE(_setpoint.velocity[1]))
+			    && (!PX4_ISFINITE(_setpoint.position[0]) || !PX4_ISFINITE(_setpoint.position[1]))) {
+				// Horizontal velocity is not controlled, reset the integrators to avoid
+				// over-corrections when starting again.
+				_control.resetIntegralXY();
+			}
+
 			_control.setState(states);
 
-			// Run position control
-			if (!_control.update(dt)) {
-				// Failsafe
-				_vehicle_constraints = {0, NAN, NAN, false, {}}; // reset constraints
+			const hrt_abstime now = hrt_absolute_time();
 
-				_control.setInputSetpoint(generateFailsafeSetpoint(vehicle_local_position.timestamp_sample, states, true));
-				_control.setVelocityLimits(_param_mpc_xy_vel_max.get(), _param_mpc_z_vel_max_up.get(), _param_mpc_z_vel_max_dn.get());
-				_control.update(dt);
+			// Run position control
+			if (_control.update(dt)) {
+
+				// Valid control update - store for fallback
+				_last_valid_setpoint = _setpoint;
+
+			} else {
+
+				// Initial update failed - Try fallback if within timeout
+				if (now < _last_valid_setpoint.timestamp + 200_ms) {
+					// Already moved into the current estimate frame by adjustSetpointForEKFResets()
+					_control.setInputSetpoint(_last_valid_setpoint);
+				}
+
+				// Still failing / not within timeout - Go to failsafe
+				if (!_control.update(dt)) {
+
+					_vehicle_constraints = {0, NAN, NAN, false, {}}; // reset constraints
+
+					_control.setInputSetpoint(generateFailsafeSetpoint(vehicle_local_position.timestamp_sample, states, true));
+					_control.setVelocityLimits(_param_mpc_xy_vel_max.get(), _param_mpc_z_vel_max_up.get(), _param_mpc_z_vel_max_dn.get());
+
+					_control.update(dt);
+				}
 			}
 
 			// Publish internal position control setpoints
@@ -565,6 +646,7 @@ void MulticopterPositionControl::Run()
 			// an update is necessary here because otherwise the takeoff state doesn't get skipped with non-altitude-controlled modes
 			_takeoff.updateTakeoffState(_vehicle_control_mode.flag_armed, _vehicle_land_detected.landed, false, 10.f, true,
 						    vehicle_local_position.timestamp_sample);
+			_control.resetIntegral();
 		}
 
 		// Publish takeoff status
@@ -633,6 +715,71 @@ trajectory_setpoint_s MulticopterPositionControl::generateFailsafeSetpoint(const
 	return failsafe_setpoint;
 }
 
+void MulticopterPositionControl::adjustSetpointForEKFResets(const vehicle_local_position_s &vehicle_local_position,
+		trajectory_setpoint_s &setpoint, trajectory_setpoint_s &fallback_setpoint)
+{
+	auto apply_reset_deltas = [&](trajectory_setpoint_s & setpoint_to_adjust) {
+		if ((setpoint_to_adjust.timestamp != 0) && (setpoint_to_adjust.timestamp < vehicle_local_position.timestamp)) {
+			if (vehicle_local_position.xy_reset_counter != _xy_reset_counter) {
+				setpoint_to_adjust.position[0] += vehicle_local_position.delta_xy[0];
+				setpoint_to_adjust.position[1] += vehicle_local_position.delta_xy[1];
+			}
+
+			if (vehicle_local_position.z_reset_counter != _z_reset_counter) {
+				setpoint_to_adjust.position[2] += vehicle_local_position.delta_z;
+			}
+
+			if (vehicle_local_position.vxy_reset_counter != _vxy_reset_counter) {
+				setpoint_to_adjust.velocity[0] += vehicle_local_position.delta_vxy[0];
+				setpoint_to_adjust.velocity[1] += vehicle_local_position.delta_vxy[1];
+			}
+
+			if (vehicle_local_position.vz_reset_counter != _vz_reset_counter) {
+				setpoint_to_adjust.velocity[2] += vehicle_local_position.delta_vz;
+			}
+
+			if (vehicle_local_position.heading_reset_counter != _heading_reset_counter) {
+				setpoint_to_adjust.yaw = wrap_pi(setpoint_to_adjust.yaw + vehicle_local_position.delta_heading);
+			}
+		}
+	};
+
+	apply_reset_deltas(setpoint);
+
+	// The counters are latched below, so a later call would find nothing changed and leave the
+	// stored fallback in the pre-reset frame.
+	apply_reset_deltas(fallback_setpoint);
+
+	if (vehicle_local_position.xy_reset_counter != _xy_reset_counter) {
+		_goto_control.ekfResetHandlerPosition(Vector3f(vehicle_local_position.x, vehicle_local_position.y, NAN));
+		_xy_reset_counter = vehicle_local_position.xy_reset_counter;
+	}
+
+	if (vehicle_local_position.z_reset_counter != _z_reset_counter) {
+		_goto_control.ekfResetHandlerPosition(Vector3f(NAN, NAN, vehicle_local_position.z));
+		_z_reset_counter = vehicle_local_position.z_reset_counter;
+	}
+
+	if (vehicle_local_position.vxy_reset_counter != _vxy_reset_counter) {
+		_vel_xy_lp_filter.reset(_vel_xy_lp_filter.getState() + Vector2f(vehicle_local_position.delta_vxy));
+		_vel_xy_notch_filter.reset();
+		_goto_control.ekfResetHandlerVelocity(Vector3f(vehicle_local_position.vx, vehicle_local_position.vy, NAN));
+		_vxy_reset_counter = vehicle_local_position.vxy_reset_counter;
+	}
+
+	if (vehicle_local_position.vz_reset_counter != _vz_reset_counter) {
+		_vel_z_lp_filter.reset(_vel_z_lp_filter.getState() + vehicle_local_position.delta_vz);
+		_vel_z_notch_filter.reset();
+		_goto_control.ekfResetHandlerVelocity(Vector3f(NAN, NAN, vehicle_local_position.vz));
+		_vz_reset_counter = vehicle_local_position.vz_reset_counter;
+	}
+
+	if (vehicle_local_position.heading_reset_counter != _heading_reset_counter) {
+		_goto_control.ekfResetHandlerHeading(vehicle_local_position.delta_heading);
+		_heading_reset_counter = vehicle_local_position.heading_reset_counter;
+	}
+}
+
 int MulticopterPositionControl::task_spawn(int argc, char *argv[])
 {
 	bool vtol = false;
@@ -646,8 +793,8 @@ int MulticopterPositionControl::task_spawn(int argc, char *argv[])
 	MulticopterPositionControl *instance = new MulticopterPositionControl(vtol);
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init()) {
 			return PX4_OK;
@@ -658,8 +805,8 @@ int MulticopterPositionControl::task_spawn(int argc, char *argv[])
 	}
 
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
@@ -696,5 +843,5 @@ logging.
 
 extern "C" __EXPORT int mc_pos_control_main(int argc, char *argv[])
 {
-	return MulticopterPositionControl::main(argc, argv);
+	return ModuleBase::main(MulticopterPositionControl::desc, argc, argv);
 }

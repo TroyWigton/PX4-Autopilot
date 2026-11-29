@@ -170,10 +170,11 @@ public:
 
 protected:
 	/**
-	 * Pointer to the default cdev file operations table; useful for
-	 * registering clone devices etc.
+	 * Accessor for the default cdev file operations table; useful for
+	 * registering clone devices etc. Defined in the platform-specific
+	 * cdev_platform.cpp.
 	 */
-	static const px4_file_operations_t	fops;
+	static const px4_file_operations_t	&fops_ref();
 
 	/**
 	 * Check the current state of the device for poll events from the
@@ -267,6 +268,14 @@ protected:
 	 * Release the driver lock.
 	 */
 	void		unlock() { px4_sem_post(&_lock); }
+
+	/**
+	 * True once any poll waiter has been registered. Read it under
+	 * ATOMIC_ENTER: poll() setup stores the waiter and then checks
+	 * poll_state() under the same section, so a waiter that registers
+	 * after a false reading sees the state change itself.
+	 */
+	bool		has_poll_waiters() const { return _max_pollwaiters > 0; }
 
 	px4_sem_t	_lock; /**< lock to protect access to all class members (also for derived classes) */
 

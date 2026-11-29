@@ -54,10 +54,11 @@ void limitTilt(Vector3f &body_unit, const Vector3f &world_unit, const float max_
 {
 	// determine tilt
 	const float dot_product_unit = body_unit.dot(world_unit);
-	float angle = acosf(dot_product_unit);
+	Vector3f rejection = body_unit - (dot_product_unit * world_unit);
+	// atan2 instead of acos: acos turns rounding errors near +-1 into large angles
+	float angle = atan2f(rejection.norm(), dot_product_unit);
 	// limit tilt
 	angle = math::min(angle, max_angle);
-	Vector3f rejection = body_unit - (dot_product_unit * world_unit);
 
 	// corner case exactly parallel vectors
 	if (rejection.norm_squared() < FLT_EPSILON) {
@@ -111,12 +112,6 @@ void bodyzToAttitude(Vector3f body_z, const float yaw_sp, vehicle_attitude_setpo
 	// copy quaternion setpoint to attitude setpoint topic
 	const Quatf q_sp{R_sp};
 	q_sp.copyTo(att_sp.q_d);
-
-	// calculate euler angles, for logging only, must not be used for control
-	const Eulerf euler{R_sp};
-	att_sp.roll_body = euler.phi();
-	att_sp.pitch_body = euler.theta();
-	att_sp.yaw_body = euler.psi();
 }
 
 Vector2f constrainXY(const Vector2f &v0, const Vector2f &v1, const float &max)

@@ -12,11 +12,11 @@ class ModuleDocumentation(object):
     """
 
     # If you add categories or subcategories, they also need to be added to the
-    # TOC in https://github.com/PX4/PX4-user_guide/blob/main/en/SUMMARY.md
+    # TOC in https://github.com/PX4/PX4-Autopilot/blob/main/docs/en/SUMMARY.md
     valid_categories = ['driver', 'estimator', 'controller', 'system',
                         'communication', 'command', 'template', 'simulation', 'autotune']
-    valid_subcategories = ['', 'distance_sensor', 'imu', 'ins', 'airspeed_sensor',
-                           'magnetometer', 'baro', 'optical_flow', 'rpm_sensor', 'transponder']
+    valid_subcategories = ['', 'adc', 'camera', 'distance_sensor', 'imu', 'ins', 'airspeed_sensor',
+                           'magnetometer', 'baro', 'optical_flow', 'radio_control','rpm_sensor', 'transponder']
 
     max_line_length = 80 # wrap lines that are longer than this
 
@@ -127,11 +127,11 @@ class ModuleDocumentation(object):
         assert(len(args) == 2) # i2c_support, spi_support
         self._paring_implicit_options = True
         if self._is_bool_true(args[0]):
-            self._handle_usage_param_flag(['\'I\'', "\"Internal I2C bus(es)\"", 'true'])
-            self._handle_usage_param_flag(['\'X\'', "\"External I2C bus(es)\"", 'true'])
+            self._handle_usage_param_flag(['\'I\'', "\"Internal I2C bus(es) (onboard sensors; shared bus only if -b is given)\"", 'true'])
+            self._handle_usage_param_flag(['\'X\'', "\"External I2C bus(es) (connector sensors, including shared buses)\"", 'true'])
         if self._is_bool_true(args[1]):
-            self._handle_usage_param_flag(['\'s\'', "\"Internal SPI bus(es)\"", 'true'])
-            self._handle_usage_param_flag(['\'S\'', "\"External SPI bus(es)\"", 'true'])
+            self._handle_usage_param_flag(['\'s\'', "\"Internal SPI bus(es) (onboard sensors; shared bus only if -b is given)\"", 'true'])
+            self._handle_usage_param_flag(['\'S\'', "\"External SPI bus (connector sensors, including shared buses)\"", 'true'])
 
         self._handle_usage_param_int(['\'b\'', '-1', '0', '16',
             "\"board-specific bus (default=all) (external SPI: n-th bus (default=1))\"", 'true'])
@@ -442,7 +442,7 @@ class SourceParser(object):
                    re.findall(r"\bstrcmp\b.*\bverb\b.*\"(.+)\"", contents)
 
         doc_commands = module_doc.all_commands() + \
-                [x for value in module_doc.all_values() for x in value.split('|')]
+                [x for value in module_doc.all_values() for x in value.replace(' ', '|').split('|')]
 
         for command in commands:
             if len(command) == 2 and command[0] == '-':
@@ -450,6 +450,9 @@ class SourceParser(object):
 
             if command in ['start', 'stop', 'status']:
                 continue # handled in the base class
+
+            if command == 'help':
+                continue # universal meta-command, used as sub-argument
 
             if not command in doc_commands:
                 print(("Warning: undocumented command '%s' in %s" %(command, scope)))

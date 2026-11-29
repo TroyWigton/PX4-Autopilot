@@ -33,7 +33,7 @@
 /**
  * @file rtl.h
  *
- * Helper class for RTL
+ * Helper class for Return
  *
  * @author Julian Oes <julian@oes.ch>
  * @author Anton Babushkin <anton.babushkin@me.com>
@@ -45,7 +45,6 @@
 
 #include "navigator_mode.h"
 #include "navigation.h"
-#include <dataman_client/DatamanClient.hpp>
 #include "rtl_base.h"
 #include "rtl_direct.h"
 #include "rtl_direct_mission_land.h"
@@ -55,30 +54,35 @@
 #include <uORB/Publication.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
+#include <uORB/SubscriptionMultiArray.hpp>
+#include <uORB/topics/battery_status.h>
 #include <uORB/topics/home_position.h>
 #include <uORB/topics/mission.h>
 #include <uORB/topics/parameter_update.h>
+#include <uORB/topics/rtl_status.h>
 #include <uORB/topics/rtl_time_estimate.h>
 
 class Navigator;
+class MissionRouteCache;
+class RTLTestPeer;
 
 class RTL : public NavigatorMode, public ModuleParams
 {
 public:
 	RTL(Navigator *navigator);
 
-	~RTL() = default;
+	~RTL() { delete _rtl_mission_type_handle; }
 
 	enum class RtlType {
-		NONE,
-		RTL_DIRECT,
-		RTL_DIRECT_MISSION_LAND,
-		RTL_MISSION_FAST,
-		RTL_MISSION_FAST_REVERSE,
+		NONE = rtl_status_s::RTL_STATUS_TYPE_NONE,
+		RTL_DIRECT = rtl_status_s::RTL_STATUS_TYPE_DIRECT_SAFE_POINT,
+		RTL_DIRECT_MISSION_LAND = rtl_status_s::RTL_STATUS_TYPE_DIRECT_MISSION_LAND,
+		RTL_MISSION_FAST = rtl_status_s::RTL_STATUS_TYPE_FOLLOW_MISSION,
+		RTL_MISSION_FAST_REVERSE = rtl_status_s::RTL_STATUS_TYPE_FOLLOW_MISSION_REVERSE,
 	};
 
-	void on_inactivation() override;
 	void on_inactive() override;
+	void on_inactivation() override;
 	void on_activation() override;
 	void on_active() override;
 
@@ -86,59 +90,118 @@ public:
 
 	void set_return_alt_min(bool min) { _enforce_rtl_alt = min; }
 
-	void updateSafePoints() { _initiate_safe_points_updated = true; }
+	bool isLanding();
 
 private:
+	friend class RTLTestPeer;
+
 	enum class DestinationType {
 		DESTINATION_TYPE_HOME,
 		DESTINATION_TYPE_MISSION_LAND,
 		DESTINATION_TYPE_SAFE_POINT,
+		DESTINATION_TYPE_CURRENT_POSITION
 	};
 
-private:
+	/**
+	 * @brief Check mission landing validity
+	 * @return true if mission has a land start, a land and is valid
+	 */
 	bool hasMissionLandStart() const;
+	bool hasValidMission() const;
 
 	/**
-	 * @brief function to call regularly to do background work
+	 * @brief Check whether there are more waypoints between current waypoint
+	 *        and the takeoff location than the end/land location.
+	 * @return true if the reverse is more items away.
 	 */
-	void updateDatamanCache();
+	bool reverseIsFurther() const;
 
+	/** rtl_status.safe_point_index if no rally point was chosen */
+	static constexpr uint8_t RTL_STATUS_NO_SAFE_POINT{UINT8_MAX};
+	static_assert(DM_KEY_SAFE_POINTS_MAX < RTL_STATUS_NO_SAFE_POINT,
+		      "rtl_status.safe_point_index must represent every configured safe-point slot");
+
+	/** Where Return goes and which executor flies there. */
+	struct ReturnSelection {
+		RtlType executor{RtlType::RTL_DIRECT};
+		DestinationType destination_type{DestinationType::DESTINATION_TYPE_HOME};
+		PositionYawSetpoint destination{};
+		uint8_t safe_point_index{RTL_STATUS_NO_SAFE_POINT};
+		bool home_has_land_approach{false}; ///< Home has a VTOL land approach, for the types that look
+		bool rally_point_has_land_approach{false}; ///< A rally point searched for this selection has one
+		float fallback_safe_time_estimate{NAN}; ///< [s] Safe return time to an available fallback, or NAN
+	};
+
+	/** Selects the destination of the current RTL_TYPE, then applies it. */
 	void setRtlTypeAndDestination();
 
+	/** Starts at Home, then lets the policy of the current RTL_TYPE change the selection. */
+	ReturnSelection selectReturn();
+	/** RTL_TYPE 0, 1 and 3: the closest allowed of Home, the mission landing and the rally points. */
+	void selectClosest(int32_t rtl_type, ReturnSelection &selection);
+	/** RTL_TYPE 2 and 4: follow the mission, or go to Home without a valid mission. */
+	void selectMissionPath(int32_t rtl_type, ReturnSelection &selection) const;
+	/** RTL_TYPE 5: the closest rally point, or the current position. */
+	void selectSafePoint(ReturnSelection &selection) const;
+	/** RTL_TYPE 6: Home if the battery reaches it, else the closest rally point. */
+	void selectHomeIfReachable(ReturnSelection &selection);
+
+	/** Creates and configures the executor, updates the avoidance planner and publishes rtl_status. */
+	void applyReturn(const ReturnSelection &selection);
+
+	PositionYawSetpoint homeDestination() const;
+
+	/** Estimates a direct Return to the destination */
+	rtl_time_estimate_s estimateDirectReturn(const PositionYawSetpoint &destination, bool follow_avoidance_path = true);
+
+	/** The VTOL land approach of the destination, or the destination itself. */
+	loiter_point_s landingLoiter(const PositionYawSetpoint &destination) const;
+
 	/**
-	 * @brief Find RTL destination.
+	 * @brief Publish the remaining time estimate to go to the Return landing point.
 	 *
+	 * While inactive, RTL_TYPE 6 also reports the lower estimate of Home and its rally point.
 	 */
-	void findRtlDestination(DestinationType &destination_type, DestinationPosition &rtl_position, float &rtl_alt);
+	void publishRemainingTimeEstimate(float fallback_safe_time_estimate);
+
+	/**
+	 * @brief Find the closest rally point within min_dist
+	 *
+	 * @param[in] skip_near_home ignore rally points within 10 m of Home
+	 * @param[out] has_land_approach a rally point looked at has a VTOL land approach
+	 */
+	PositionYawSetpoint findClosestSafePoint(float min_dist, bool skip_near_home, uint8_t &safe_point_index,
+			bool &has_land_approach) const;
+
+	/**
+	 * @brief Smallest remaining time [s] of the connected batteries, NAN if none reports one.
+	 */
+	float worstBatteryTimeRemaining();
 
 	/**
 	 * @brief Set the position of the land start marker in the planned mission as destination.
 	 *
 	 */
-	void setLandPosAsDestination(DestinationPosition &rtl_position, mission_item_s &land_mission_item) const;
+	void setLandPosAsDestination(PositionYawSetpoint &rtl_position, mission_item_s &land_mission_item) const;
 
 	/**
-	 * @brief Set the safepoint as destination.
-	 *
-	 * @param mission_safe_point is the mission safe point/rally point to set as destination.
-	 */
-	void setSafepointAsDestination(DestinationPosition &rtl_position, const mission_item_s &mission_safe_point) const;
-
-	/**
-	 * @brief calculate return altitude from cone half angle
+	 * @brief calculate return altitude from return altitude parameter, current altitude and cone angle
 	 *
 	 * @param[in] rtl_position landing position of the rtl
-	 * @param[in] cone_half_angle_deg half angle of the cone [deg]
+	 *
 	 * @return return altitude
 	 */
-	float calculate_return_alt_from_cone_half_angle(const DestinationPosition &rtl_position,
-			float cone_half_angle_deg) const;
+	float computeReturnAltitude(const PositionYawSetpoint &rtl_position) const;
 
 	/**
-	 * @brief initialize RTL mission type
+	 * @brief initialize Return mission type
 	 *
+	 * @return false if the executor could not be allocated
 	 */
-	void init_rtl_mission_type();
+	bool initRtlMissionType(RtlType new_rtl_type);
+
+	/** Runs the selected executor active, then the other one inactive. */
+	void runExecutors();
 
 	/**
 	 * @brief Update parameters
@@ -147,58 +210,20 @@ private:
 	void parameters_update();
 
 	/**
-	 * @brief read VTOL land approaches
-	 *
-	 * @param[in] rtl_position landing position of the rtl
-	 *
+	 * @brief Return the wind-selected VTOL approach for destination, or an invalid loiter if none exists.
 	 */
-	land_approaches_s readVtolLandApproaches(DestinationPosition rtl_position) const;
-
-	/**
-	 * @brief Has VTOL land approach
-	 *
-	 * @param[in] rtl_position landing position of the rtl
-	 *
-	 * @return true if home land approaches are defined for home position
-	 * @return false otherwise
-	 */
-	bool hasVtolLandApproach(const DestinationPosition &rtl_position) const;
-
-	/**
-	 * @brief Choose best landing approach
-	 *
-	 * Choose best landing approach for home considering wind
-	 *
-	 * @return loiter_point_s best landing approach
-	 */
-	loiter_point_s chooseBestLandingApproach(const land_approaches_s &vtol_land_approaches);
-
-	enum class DatamanState {
-		UpdateRequestWait,
-		Read,
-		ReadWait,
-		Load,
-		Error
-	};
+	loiter_point_s selectLandingApproach(const PositionYawSetpoint &destination) const;
 
 	hrt_abstime _destination_check_time{0};
 
 	RtlBase *_rtl_mission_type_handle{nullptr};
-	RtlType _set_rtl_mission_type{RtlType::NONE};
-
 	RtlType _rtl_type{RtlType::RTL_DIRECT};
-
-	DatamanState _dataman_state{DatamanState::UpdateRequestWait};
-	DatamanState _error_state{DatamanState::UpdateRequestWait};
-	uint16_t _update_counter{0}; ///< dataman update counter: if it does not match, safe points data was updated
-	bool _safe_points_updated{false}; ///< flag indicating if safe points are updated to dataman cache
-	mutable DatamanCache _dataman_cache_safepoint{"rtl_dm_cache_miss_geo", 4};
-	DatamanClient	&_dataman_client_safepoint = _dataman_cache_safepoint.client();
-	bool _initiate_safe_points_updated{true}; ///< flag indicating if safe points update is needed
-	mutable DatamanCache _dataman_cache_landItem{"rtl_dm_cache_miss_land", 2};
-	int16_t _mission_counter = -1;
-
-	mission_stats_entry_s _stats;
+	RtlType _init_failure_reported{RtlType::NONE}; ///< Logged failing executor type, reset by a successful init or activation.
+	uint32_t _mission_land_failure_mission_id{0};
+	uint16_t _mission_land_failure_count{0};
+	int32_t _mission_land_failure_index{-1};
+	uint8_t _mission_land_failure_dataman_id{DM_KEY_WAYPOINTS_OFFBOARD_0};
+	bool _mission_land_failure_reported{false};
 
 	RtlDirect _rtl_direct;
 
@@ -206,11 +231,11 @@ private:
 
 	DEFINE_PARAMETERS(
 		(ParamInt<px4::params::RTL_TYPE>)          _param_rtl_type,
-		(ParamInt<px4::params::RTL_CONE_ANG>)      _param_rtl_cone_half_angle_deg,
+		(ParamInt<px4::params::RTL_CONE_ANG>)      _param_rtl_cone_ang,
 		(ParamFloat<px4::params::RTL_RETURN_ALT>)  _param_rtl_return_alt,
 		(ParamFloat<px4::params::RTL_MIN_DIST>)    _param_rtl_min_dist,
 		(ParamFloat<px4::params::NAV_ACC_RAD>)     _param_nav_acc_rad,
-		(ParamInt<px4::params::RTL_APPR_FORCE>)    _param_rtl_approach_force
+		(ParamInt<px4::params::RTL_APPR_FORCE>)    _param_rtl_appr_force
 	)
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
@@ -220,6 +245,8 @@ private:
 	uORB::SubscriptionData<mission_s> _mission_sub{ORB_ID(mission)};
 	uORB::SubscriptionData<home_position_s> _home_pos_sub{ORB_ID(home_position)};
 	uORB::SubscriptionData<wind_s>		_wind_sub{ORB_ID(wind)};
+	uORB::SubscriptionMultiArray<battery_status_s, battery_status_s::MAX_INSTANCES> _battery_status_subs{ORB_ID::battery_status};
 
 	uORB::Publication<rtl_time_estimate_s> _rtl_time_estimate_pub{ORB_ID(rtl_time_estimate)};
+	uORB::Publication<rtl_status_s> _rtl_status_pub{ORB_ID(rtl_status)};
 };

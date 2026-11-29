@@ -54,25 +54,27 @@ void Ekf::controlFusionModes(const imuSample &imu_delayed)
 
 		if (_system_flag_buffer->pop_first_older_than(imu_delayed.time_us, &system_flags_delayed)) {
 
+			set_armed_status(system_flags_delayed.armed);
 			set_vehicle_at_rest(system_flags_delayed.at_rest);
 			set_in_air_status(system_flags_delayed.in_air);
 
 			set_is_fixed_wing(system_flags_delayed.is_fixed_wing);
+			set_in_transition(system_flags_delayed.in_transition);
 
 			if (system_flags_delayed.gnd_effect) {
 				set_gnd_effect();
 			}
+
+			set_constant_pos(system_flags_delayed.constant_pos);
 		}
 	}
 
 	// monitor the tilt alignment
 	if (!_control_status.flags.tilt_align) {
 		// whilst we are aligning the tilt, monitor the variances
-		const Vector3f angle_err_var_vec = getQuaternionVariance();
-
-		// Once the tilt variances have reduced to equivalent of 3deg uncertainty
+		// Once the tilt variances have reduced to equivalent of 3 deg uncertainty
 		// and declare the tilt alignment complete
-		if ((angle_err_var_vec(0) + angle_err_var_vec(1)) < sq(math::radians(3.0f))) {
+		if (getTiltVariance() < sq(math::radians(3.f))) {
 			_control_status.flags.tilt_align = true;
 
 			// send alignment status message to the console
@@ -104,16 +106,25 @@ void Ekf::controlFusionModes(const imuSample &imu_delayed)
 
 #if defined(CONFIG_EKF2_MAGNETOMETER)
 	// control use of observations for aiding
-	controlMagFusion();
+	controlMagFusion(imu_delayed);
 #endif // CONFIG_EKF2_MAGNETOMETER
 
 #if defined(CONFIG_EKF2_OPTICAL_FLOW)
-	controlOpticalFlowFusion(imu_delayed);
+	_flow_aiding.update(*this, imu_delayed);
 #endif // CONFIG_EKF2_OPTICAL_FLOW
 
 #if defined(CONFIG_EKF2_GNSS)
 	controlGpsFusion(imu_delayed);
 #endif // CONFIG_EKF2_GNSS
+
+#if defined(CONFIG_EKF2_RANGING_BEACON)
+	controlRangingBeaconFusion(imu_delayed);
+#endif // CONFIG_EKF2_RANGING_BEACON
+
+#if defined(CONFIG_EKF2_AUX_GLOBAL_POSITION) && defined(MODULE_NAME)
+	_aux_global_position.update(*this, imu_delayed);
+	_control_status.flags.aux_gpos = _aux_global_position.anySourceFusing();
+#endif // CONFIG_EKF2_AUX_GLOBAL_POSITION
 
 #if defined(CONFIG_EKF2_AIRSPEED)
 	controlAirDataFusion(imu_delayed);
@@ -135,19 +146,22 @@ void Ekf::controlFusionModes(const imuSample &imu_delayed)
 
 #if defined(CONFIG_EKF2_EXTERNAL_VISION)
 	// Additional data odometry data from an external estimator can be fused.
-	controlExternalVisionFusion();
+	controlExternalVisionFusion(imu_delayed);
 #endif // CONFIG_EKF2_EXTERNAL_VISION
 
 #if defined(CONFIG_EKF2_AUXVEL)
 	// Additional horizontal velocity data from an auxiliary sensor can be fused
-	controlAuxVelFusion();
+	controlAuxVelFusion(imu_delayed);
 #endif // CONFIG_EKF2_AUXVEL
 
-	controlZeroInnovationHeadingUpdate();
+#if defined(CONFIG_EKF2_TERRAIN)
+	controlTerrainFakeFusion();
+	updateTerrainValidity();
+#endif // CONFIG_EKF2_TERRAIN
 
 	_zero_velocity_update.update(*this, imu_delayed);
 
-	if (_params.imu_ctrl & static_cast<int32_t>(ImuCtrl::GyroBias)) {
+	if (_params.ekf2_imu_ctrl & static_cast<int32_t>(ImuCtrl::GyroBias)) {
 		_zero_gyro_update.update(*this, imu_delayed);
 	}
 
@@ -157,4 +171,10 @@ void Ekf::controlFusionModes(const imuSample &imu_delayed)
 
 	// check if we are no longer fusing measurements that directly constrain velocity drift
 	updateDeadReckoningStatus();
+
+	const bool yaw_aiding = _control_status.flags.mag_hdg || _control_status.flags.mag_3D
+				|| _control_status.flags.ev_yaw || _control_status.flags.gnss_yaw;
+	// North/East aiding only constrains the heading when the vehicle accelerates horizontally, never at rest
+	const bool ne_aiding_heading = isNorthEastAidingActive() && !_control_status.flags.vehicle_at_rest;
+	_control_status.flags.heading_observable = ne_aiding_heading || yaw_aiding;
 }

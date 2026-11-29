@@ -98,7 +98,6 @@ IOController::IOController(const char *name, const px4::wq_config_t &config) :
 
 void IOController::Run()
 {
-
 	actuator_outputs_s actuator_outputs;
 
 	while (_actuator_outputs_sub.update(&actuator_outputs)) {
@@ -115,11 +114,9 @@ void IOController::Run()
 						     (1.0f / (float)(_rate * 2)) * 1000000);
 
 				up_pwm_servo_set(i, setpoint);
-				up_pwm_update(i);
 			}
+
+			up_pwm_update(_pwm_mask);
 		}
-
 	}
-
-
 }

@@ -32,7 +32,7 @@
  ****************************************************************************/
 
 /**
- * @file uploader.cpp
+ * @file px4io_uploader.cpp
  * Firmware uploader for PX4IO
  */
 
@@ -55,7 +55,7 @@
 #include <sys/stat.h>
 #include <nuttx/arch.h>
 
-#include <crc32.h>
+#include <nuttx/crc32.h>
 
 #include "uploader.h"
 

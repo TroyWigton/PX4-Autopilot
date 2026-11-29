@@ -1,6 +1,7 @@
 menuconfig DRIVERS_UAVCAN
 	bool "uavcan"
 	default n
+    depends on PLATFORM_NUTTX
 	---help---
 		Enable support for uavcan
 
@@ -25,6 +26,11 @@ if DRIVERS_UAVCAN
         bool "Include safety state controller"
         default y
 
+    config UAVCAN_REMOTEID_CONTROLLER
+        bool "Include remote ID controller"
+        default y
+        depends on MODULES_MAVLINK
+
     config UAVCAN_RGB_CONTROLLER
         bool "Include rgb controller"
         default y
@@ -42,7 +48,7 @@ if DRIVERS_UAVCAN
         default y
 
     config UAVCAN_SENSOR_BATTERY
-        bool "Subscribe to Battery:                     uavcan::equipment::power::BatteryInfo | ardupilot::equipment::power::BatteryInfoAux"
+        bool "Subscribe to Battery:                     uavcan::equipment::power::BatteryInfo | ardupilot::equipment::power::BatteryInfoAux | cuav::equipment::power::CBAT"
         default y
 
     config UAVCAN_SENSOR_DIFFERENTIAL_PRESSURE
@@ -53,8 +59,16 @@ if DRIVERS_UAVCAN
         bool "Subscribe to Flow:                        com::hex::equipment::flow::Measurement"
         default y
 
+    config UAVCAN_SENSOR_FUEL_TANK_STATUS
+        bool "Subscribe to Fuel Tank Status:            uavcan::equipment::ice::FuelTankStatus"
+        default y
+
     config UAVCAN_SENSOR_GNSS
         bool "Subscribe to GPS:                         uavcan::equipment::gnss::Auxiliary | uavcan::equipment::gnss::Fix | uavcan::equipment::gnss::Fix2"
+        default y
+
+    config UAVCAN_SENSOR_GNSS_RELATIVE
+        bool "Subscribe to GPS Relative:                ardupilot::equipment::gnss::RelPosHeading"
         default y
 
     config UAVCAN_SENSOR_HYGROMETER
@@ -86,14 +100,3 @@ depends on DRIVERS_UAVCAN || DRIVERS_UAVCANNODE
     default 2
     ---help---
         Interface count for UAVCANv0
-
-menuconfig BOARD_UAVCAN_PERIPHERALS
-depends on DRIVERS_UAVCAN
-    string "UAVCAN peripheral firmware"
-    help
-        list of UAVCAN peripheral firmware to build and embed
-
-menuconfig BOARD_UAVCAN_TIMER_OVERRIDE
-depends on DRIVERS_UAVCAN
-    int "UAVCAN timer override"
-    default 0

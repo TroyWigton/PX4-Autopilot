@@ -67,7 +67,7 @@
 /* Preprocessor calculation of publisher count */
 
 #define UAVCAN_PUB_COUNT CONFIG_CYPHAL_GNSS_PUBLISHER + \
-	CONFIG_CYPHAL_ESC_CONTROLLER + \
+	2 * CONFIG_CYPHAL_ESC_CONTROLLER + \
 	CONFIG_CYPHAL_READINESS_PUBLISHER + \
 	CONFIG_CYPHAL_UORB_ACTUATOR_OUTPUTS_PUBLISHER + \
 	CONFIG_CYPHAL_UORB_SENSOR_GPS_PUBLISHER
@@ -78,7 +78,8 @@
 #include "CanardInterface.hpp"
 
 #include <uORB/topics/actuator_outputs.h>
-#include <uORB/topics/sensor_gps.h>
+#include <uORB/topics/sensor_gnss.h>
+#include <uavcan/node/port/List_0_1.h>
 
 #include "Actuators/EscClient.hpp"
 #include "Publishers/udral/Readiness.hpp"
@@ -103,6 +104,7 @@ public:
 
 	UavcanPublisher *getPublisher(const char *subject_name);
 
+	void fillSubjectIdList(uavcan_node_port_SubjectIDList_0_1 &publishers_list);
 private:
 	void updateDynamicPublications();
 
@@ -131,6 +133,14 @@ private:
 			"udral.esc",
 			0
 		},
+		{
+			[](CanardHandle & handle, UavcanParamManager & pmgr) -> UavcanPublisher *
+			{
+				return new ReadinessPublisher(handle, pmgr);
+			},
+			"udral.readiness",
+			0
+		},
 #endif
 #if CONFIG_CYPHAL_READINESS_PUBLISHER
 		{
@@ -156,9 +166,9 @@ private:
 		{
 			[](CanardHandle & handle, UavcanParamManager & pmgr) -> UavcanPublisher *
 			{
-				return new uORB_over_UAVCAN_Publisher<sensor_gps_s>(handle, pmgr, ORB_ID(sensor_gps));
+				return new uORB_over_UAVCAN_Publisher<sensor_gnss_s>(handle, pmgr, ORB_ID(sensor_gnss));
 			},
-			"uorb.sensor_gps",
+			"uorb.sensor_gnss",
 			0
 		},
 #endif

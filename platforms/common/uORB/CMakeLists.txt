@@ -42,11 +42,14 @@ set(SRCS)
 
 set(SRCS_COMMON
 	ORBSet.hpp
+	Publication.cpp
 	Publication.hpp
 	PublicationMulti.hpp
 	Subscription.cpp
 	Subscription.hpp
+	SubscriptionCallback.cpp
 	SubscriptionCallback.hpp
+	SubscriptionInterval.cpp
 	SubscriptionInterval.hpp
 	SubscriptionMultiArray.hpp
 	uORB.cpp
@@ -78,7 +81,7 @@ if (NOT DEFINED CONFIG_BUILD_FLAT AND "${PX4_PLATFORM}" MATCHES "nuttx")
 		${SRCS_COMMON}
 		${SRCS_KERNEL}
 		)
-	target_link_libraries(uORB_kernel PRIVATE cdev uorb_msgs nuttx_mm heatshrink)
+	target_link_libraries(uORB_kernel PRIVATE cdev uorb_msgs nuttx_mm heatshrink nuttx_kmm)
 	target_compile_options(uORB_kernel PRIVATE ${MAX_CUSTOM_OPT_LEVEL} -D__KERNEL__)
 
 	# User side library in nuttx kernel/protected build
@@ -111,4 +114,6 @@ if(PX4_TESTING)
 	add_subdirectory(uORB_tests)
 endif()
 
-px4_add_functional_gtest(SRC uORBMessageFieldsTest.cpp LINKLIBS uORB)
+if(PX4_TESTING)
+	add_subdirectory(test)
+endif()

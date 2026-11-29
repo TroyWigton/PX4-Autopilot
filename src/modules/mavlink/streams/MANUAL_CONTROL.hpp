@@ -67,11 +67,13 @@ private:
 		if (_manual_control_setpoint_sub.update(&manual_control_setpoint)) {
 			mavlink_manual_control_t msg{};
 
-			msg.target = mavlink_system.sysid;
-			msg.x = manual_control_setpoint.pitch * 1000;
-			msg.y = manual_control_setpoint.roll * 1000;
-			msg.z = manual_control_setpoint.throttle * 1000;
-			msg.r = manual_control_setpoint.yaw * 1000;
+			msg.target = mavlink_msg_target_field(mavlink_system.sysid);
+			msg.x = manual_control_setpoint.pitch * 1000.f;
+			msg.y = manual_control_setpoint.roll * 1000.f;
+			// Convert from internal range [-1, 1] to [0, 1000]
+			// ([-1, 1] + 1) / 2 * 1000 = [0, 1000]
+			msg.z = (manual_control_setpoint.throttle + 1.0f) * 500.0f;
+			msg.r = manual_control_setpoint.yaw * 1000.f;
 
 			manual_control_switches_s manual_control_switches{};
 
@@ -84,7 +86,40 @@ private:
 				msg.buttons |= (manual_control_switches.kill_switch << (shift * 6));
 			}
 
-			mavlink_msg_manual_control_send_struct(_mavlink->get_channel(), &msg);
+			if (PX4_ISFINITE(manual_control_setpoint.aux1)) {
+				msg.enabled_extensions |= (1u << 2);
+				msg.aux1 = manual_control_setpoint.aux1 * 1000.f;
+			}
+
+			if (PX4_ISFINITE(manual_control_setpoint.aux2)) {
+				msg.enabled_extensions |= (1u << 3);
+				msg.aux2 = manual_control_setpoint.aux2 * 1000.f;
+			}
+
+			if (PX4_ISFINITE(manual_control_setpoint.aux3)) {
+				msg.enabled_extensions |= (1u << 4);
+				msg.aux3 = manual_control_setpoint.aux3 * 1000.f;
+			}
+
+			if (PX4_ISFINITE(manual_control_setpoint.aux4)) {
+				msg.enabled_extensions |= (1u << 5);
+				msg.aux4 = manual_control_setpoint.aux4 * 1000.f;
+			}
+
+			if (PX4_ISFINITE(manual_control_setpoint.aux5)) {
+				msg.enabled_extensions |= (1u << 6);
+				msg.aux5 = manual_control_setpoint.aux5 * 1000.f;
+			}
+
+			if (PX4_ISFINITE(manual_control_setpoint.aux6)) {
+				msg.enabled_extensions |= (1u << 7);
+				msg.aux6 = manual_control_setpoint.aux6 * 1000.f;
+			}
+
+			// The target field is called "target" here, so mavlink_msg_send_struct_target() doesn't fit.
+			_mav_finalize_message_chan_send_target(_mavlink->get_channel(), MAVLINK_MSG_ID_MANUAL_CONTROL, (const char *)&msg,
+							       MAVLINK_MSG_ID_MANUAL_CONTROL_MIN_LEN, MAVLINK_MSG_ID_MANUAL_CONTROL_LEN,
+							       MAVLINK_MSG_ID_MANUAL_CONTROL_CRC, mavlink_system.sysid);
 
 			return true;
 		}

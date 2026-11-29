@@ -51,7 +51,7 @@ using matrix::Quatf;
 using matrix::Eulerf;
 
 // Call the constructor of _sticks to establish Follow Target class as a parent as ModuleParams class
-// which enables chained paramter update sequence, which keeps the parameters in _sticks up to date.
+// which enables chained parameter update sequence, which keeps the parameters in _sticks up to date.
 FlightTaskAutoFollowTarget::FlightTaskAutoFollowTarget() : _sticks(this)
 {
 	_target_estimator.Start();
@@ -89,6 +89,11 @@ bool FlightTaskAutoFollowTarget::activate(const trajectory_setpoint_s &last_setp
 	// Save the home position z value to enable relative altitude setpoints to arming position (home) altitude
 	if (_sub_home_position.get().valid_alt) {
 		_home_position_z = _sub_home_position.get().z;
+
+		// home z is taken to be in the current frame, the first update records which one that is
+		_ref_alt = NAN;
+		_ref_timestamp = 0;
+		_vehicle_z_last = NAN;
 
 	} else {
 		ret = false; // Don't activate Follow Target task if home position is not valid
@@ -131,8 +136,15 @@ void FlightTaskAutoFollowTarget::updateTargetPositionVelocityFilter(const follow
 						TARGET_ESTIMATOR_TIMEOUT_US);
 	_last_valid_target_estimator_timestamp = follow_target_estimator.timestamp;
 
+	// the estimate restarted, in a new local frame or after it was lost, so the filter restarts on it instead
+	// of sliding over from where it was
+	const bool target_estimator_restarted = follow_target_estimator.last_filter_reset_timestamp !=
+						_last_target_estimator_reset_timestamp;
+	_last_target_estimator_reset_timestamp = follow_target_estimator.last_filter_reset_timestamp;
+
 	if (!_target_position_velocity_filter.getState().isAllFinite()
-	    || !_target_position_velocity_filter.getRate().isAllFinite() || target_estimator_timed_out) {
+	    || !_target_position_velocity_filter.getRate().isAllFinite() || target_estimator_timed_out
+	    || target_estimator_restarted) {
 		_target_position_velocity_filter.reset(pos_ned_est, vel_ned_est);
 
 	} else {
@@ -144,7 +156,7 @@ void FlightTaskAutoFollowTarget::updateRcAdjustedFollowHeight(const Sticks &stic
 {
 	// Only apply Follow height adjustment if height setpoint and current height are within time window
 	if (fabsf(_position_setpoint(2) - _position(2)) < FOLLOW_HEIGHT_USER_ADJUST_SPEED * USER_ADJUSTMENT_ERROR_TIME_WINDOW) {
-		// RC Throttle stick input for changing follow height
+		// Manual Throttle stick input for changing follow height
 		const float height_change_speed = FOLLOW_HEIGHT_USER_ADJUST_SPEED * sticks.getThrottleZeroCenteredExpo();
 		const float new_height = _follow_height + height_change_speed * _deltatime;
 		_follow_height = constrain(new_height, MINIMUM_SAFETY_ALTITUDE, FOLLOW_HEIGHT_MAX);
@@ -157,7 +169,7 @@ void FlightTaskAutoFollowTarget::updateRcAdjustedFollowDistance(const Sticks &st
 	// Only apply Follow distance adjustment if distance setting and current distance are within time window
 	if (fabsf(drone_to_target_vector.length() - _follow_distance) < FOLLOW_DISTANCE_USER_ADJUST_SPEED *
 	    USER_ADJUSTMENT_ERROR_TIME_WINDOW) {
-		// RC Pitch stick input for changing distance
+		// Manual Pitch stick input for changing distance
 		const float distance_change_speed = FOLLOW_DISTANCE_USER_ADJUST_SPEED * sticks.getPitchExpo();
 		const float new_distance = _follow_distance + distance_change_speed * _deltatime;
 		_follow_distance = constrain(new_distance, MINIMUM_DISTANCE_TO_TARGET_FOR_YAW_CONTROL, FOLLOW_DISTANCE_MAX);
@@ -171,9 +183,9 @@ void FlightTaskAutoFollowTarget::updateRcAdjustedFollowAngle(const Sticks &stick
 	// Wrap orbit angle difference, to get the shortest angle between them
 	if (fabsf(matrix::wrap_pi(measured_orbit_angle - tracked_orbit_angle_setpoint)) < FOLLOW_ANGLE_USER_ADJUST_SPEED *
 	    USER_ADJUSTMENT_ERROR_TIME_WINDOW) {
-		// RC Roll stick input for changing follow angle. When user commands RC stick input: +Roll (right), angle increases (clockwise)
+		// Manual Roll stick input for changing follow angle. When user commands manual stick input: +Roll (right), angle increases (clockwise)
 		// Constrain adjust speed [rad/s] so that drone can actually catch up. Otherwise, the follow angle
-		// command can be too ahead that drone's behavior would be un-responsive to RC stick inputs.
+		// command can be too ahead that drone's behavior would be un-responsive to manual stick inputs.
 		const float angle_adjust_speed_max = min(FOLLOW_ANGLE_USER_ADJUST_SPEED,
 						     _param_flw_tgt_max_vel.get() / _follow_distance);
 		const float angle_change_speed = angle_adjust_speed_max * sticks.getRollExpo();
@@ -308,7 +320,48 @@ bool FlightTaskAutoFollowTarget::update()
 	// Get the latest target estimator message for target position and velocity
 	_follow_target_estimator_sub.update(&_follow_target_estimator);
 
-	if (_follow_target_estimator.timestamp > 0 && _follow_target_estimator.valid) {
+	// A reference change, on an estimator switch or a new origin, moves the local frame under the vehicle, and
+	// home moves with it by the change of the reference altitude. EKF2 publishes ref_alt 0 with z_global set
+	// while it has no altitude origin and keeps z where it is when the first origin arrives, so from or to that
+	// placeholder home moves by the jump the vehicle's own z makes instead. That and the delta_z of minus the
+	// origin altitude EKF2 reports at that moment are EKF2 bugs with their own fix to come, after which this
+	// fallback can go. The task holds until the estimate has restarted in the new frame, and the filtered
+	// target restarts with it.
+	const vehicle_local_position_s &local_position = _sub_vehicle_local_position.get();
+	bool frame_moved = false;
+
+	if (local_position.xy_global && (local_position.ref_timestamp != _ref_timestamp)) {
+		frame_moved = (_ref_timestamp != 0);
+		_ref_timestamp = local_position.ref_timestamp;
+	}
+
+	if (local_position.z_global && PX4_ISFINITE(local_position.ref_alt)
+	    && (!PX4_ISFINITE(_ref_alt) || (fabsf(local_position.ref_alt - _ref_alt) > 1e-3f))) {
+		if (PX4_ISFINITE(_ref_alt)) {
+			frame_moved = true;
+
+			if (!matrix::isEqualF(_ref_alt, 0.f) && !matrix::isEqualF(local_position.ref_alt, 0.f)) {
+				_home_position_z += local_position.ref_alt - _ref_alt;
+
+			} else if (PX4_ISFINITE(_vehicle_z_last) && PX4_ISFINITE(_position(2))) {
+				// the vehicle's z jump, less what it flew in this cycle
+				const float flown = PX4_ISFINITE(_velocity(2)) ? _velocity(2) * _deltatime : 0.f;
+				_home_position_z += _position(2) - _vehicle_z_last - flown;
+			}
+		}
+
+		_ref_alt = local_position.ref_alt;
+	}
+
+	_vehicle_z_last = _position(2);
+
+	if (!PX4_ISFINITE(_dist_to_bottom) && _sub_home_position.get().valid_alt) {
+		// without a distance sensor the base class measures the distance to ground from home's published local z,
+		// which commander doesn't move when the frame changes, so take it from the tracked home z instead
+		_dist_to_ground = _home_position_z - _position(2);
+	}
+
+	if (_follow_target_estimator.timestamp > 0 && _follow_target_estimator.valid && !frame_moved) {
 		updateTargetPositionVelocityFilter(_follow_target_estimator);
 		const Vector3f target_position_filtered = _target_position_velocity_filter.getState();
 		const Vector3f target_velocity_filtered = _target_position_velocity_filter.getRate();
@@ -319,7 +372,7 @@ bool FlightTaskAutoFollowTarget::update()
 		// Actual orbit angle measured around the target, which is pointing from target to drone, so M_PI_F difference.
 		const float measured_orbit_angle = matrix::wrap_pi(drone_to_target_heading + M_PI_F);
 
-		// Update the sticks object to fetch recent data and update follow distance, angle and height via RC commands
+		// Update the sticks object to fetch recent data and update follow distance, angle and height via manual commands
 		_sticks.checkAndUpdateStickInputs();
 
 		if (_sticks.isAvailable()) {
@@ -401,6 +454,7 @@ bool FlightTaskAutoFollowTarget::update()
 		// Target estimate is invalid : Stay in current position
 		_position_setpoint.setAll(NAN);
 		_velocity_setpoint.setAll(0.0f);
+		_acceleration_setpoint.setAll(NAN);
 	}
 
 	// Follow Target Status message for debugging

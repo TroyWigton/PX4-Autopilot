@@ -39,7 +39,7 @@
 #include <lib/matrix/matrix/math.hpp>
 
 #include <uORB/Subscription.hpp>
-#include <uORB/topics/airspeed.h>
+#include <uORB/topics/airspeed_validated.h>
 #include <uORB/topics/battery_status.h>
 #include <uORB/topics/estimator_selector_status.h>
 #include <uORB/topics/estimator_status.h>
@@ -51,11 +51,14 @@
 #include <uORB/topics/vehicle_attitude_setpoint.h>
 #include <uORB/topics/vehicle_global_position.h>
 #include <uORB/topics/vehicle_thrust_setpoint.h>
-#include <uORB/topics/sensor_gps.h>
+#include <uORB/topics/vehicle_gnss.h>
 #include <uORB/topics/vehicle_local_position.h>
+#include <uORB/topics/vehicle_attitude.h>
 #include <uORB/topics/vehicle_status.h>
+#include <uORB/topics/failure_detector_status.h>
 #include <uORB/topics/failsafe_flags.h>
 #include <uORB/topics/health_report.h>
+#include <uORB/topics/vehicle_air_data.h>
 
 #include <px4_platform_common/events.h>
 
@@ -125,18 +128,21 @@ private:
 			updated |= _temperature.valid();
 			updated |= _throttle.valid();
 			updated |= _windspeed.valid();
-			updated |= write_airspeed(&msg);
-			updated |= write_attitude_sp(&msg);
-			updated |= write_battery_status(&msg);
-			updated |= write_estimator_status(&msg);
-			updated |= write_fw_ctrl_status(&msg);
-			updated |= write_geofence_result(&msg);
-			updated |= write_global_position(&msg);
-			updated |= write_mission_result(&msg);
-			updated |= write_tecs_status(&msg);
-			updated |= write_vehicle_status(&msg);
+			updated |= write_attitude_setpoint_if_updated(&msg);
+			updated |= write_estimator_status_if_updated(&msg);
+			updated |= write_fw_ctrl_status_if_updated(&msg);
+			updated |= write_geofence_result_if_updated(&msg);
+			updated |= write_global_position_if_updated(&msg);
+			updated |= write_heading_if_updated(&msg);
+			updated |= write_mission_result_if_updated(&msg);
 			updated |= write_failsafe_flags(&msg);
-			updated |= write_wind(&msg);
+			updated |= write_failure_detector_status(&msg);
+
+			// these topics are already updated in update_data() and thus we just copy them here
+			write_battery_status(&msg);
+			write_tecs_status(&msg);
+			write_vehicle_status(&msg);
+			write_wind(&msg);
 
 			if (updated) {
 				msg.timestamp = t / 1000;
@@ -240,27 +246,14 @@ private:
 		_last_reset_time = t;
 	}
 
-	bool write_airspeed(mavlink_high_latency2_t *msg)
-	{
-		airspeed_s airspeed;
-
-		if (_airspeed_sub.update(&airspeed)) {
-			if (airspeed.confidence < 0.95f) { // the same threshold as for the commander
-				msg->failure_flags |= HL_FAILURE_FLAG_DIFFERENTIAL_PRESSURE;
-			}
-
-			return true;
-		}
-
-		return false;
-	}
-
-	bool write_attitude_sp(mavlink_high_latency2_t *msg)
+	bool write_attitude_setpoint_if_updated(mavlink_high_latency2_t *msg)
 	{
 		vehicle_attitude_setpoint_s attitude_sp;
 
 		if (_attitude_sp_sub.update(&attitude_sp)) {
-			msg->target_heading = static_cast<uint8_t>(math::degrees(matrix::wrap_2pi(attitude_sp.yaw_body)) * 0.5f);
+
+			msg->target_heading = static_cast<uint8_t>(math::degrees(matrix::wrap_2pi(matrix::Eulerf(matrix::Quatf(
+						      attitude_sp.q_d)).psi())) * 0.5f);
 			return true;
 		}
 
@@ -274,11 +267,12 @@ private:
 		for (int i = 0; i < battery_status_s::MAX_INSTANCES; i++) {
 			battery_status_s battery;
 
-			if (_batteries[i].subscription.update(&battery)) {
+			if (_batteries[i].subscription.copy(&battery)) {
 				updated = true;
 				_batteries[i].connected = battery.connected;
 
-				if (battery.warning > battery_status_s::BATTERY_WARNING_LOW) {
+				if (battery.warning > battery_status_s::WARNING_LOW
+				    && battery.warning != battery_status_s::WARNING_CHARGING) {
 					msg->failure_flags |= HL_FAILURE_FLAG_BATTERY;
 				}
 			}
@@ -287,11 +281,12 @@ private:
 		return updated;
 	}
 
-	bool write_estimator_status(mavlink_high_latency2_t *msg)
+	bool write_estimator_status_if_updated(mavlink_high_latency2_t *msg)
 	{
 		// use primary estimator_status
-		if (_estimator_selector_status_sub.updated()) {
-			estimator_selector_status_s estimator_selector_status;
+		estimator_selector_status_s estimator_selector_status;
+
+		if (_estimator_selector_status_sub.update(&estimator_selector_status)) {
 
 			if (_estimator_selector_status_sub.copy(&estimator_selector_status)) {
 				if (estimator_selector_status.primary_instance != _estimator_status_sub.get_instance()) {
@@ -304,8 +299,7 @@ private:
 
 		if (_estimator_status_sub.update(&estimator_status)) {
 			if (estimator_status.gps_check_fail_flags > 0 ||
-			    estimator_status.filter_fault_flags > 0 ||
-			    estimator_status.innovation_check_flags > 0) {
+			    estimator_status.filter_fault_flags > 0) {
 
 				msg->failure_flags |= HL_FAILURE_FLAG_ESTIMATOR;
 			}
@@ -320,7 +314,7 @@ private:
 		return false;
 	}
 
-	bool write_fw_ctrl_status(mavlink_high_latency2_t *msg)
+	bool write_fw_ctrl_status_if_updated(mavlink_high_latency2_t *msg)
 	{
 		position_controller_status_s pos_ctrl_status;
 
@@ -334,13 +328,13 @@ private:
 		return false;
 	}
 
-	bool write_geofence_result(mavlink_high_latency2_t *msg)
+	bool write_geofence_result_if_updated(mavlink_high_latency2_t *msg)
 	{
 		geofence_result_s geofence;
 
 		if (_geofence_sub.update(&geofence)) {
-			if (geofence.geofence_max_dist_triggered || geofence.geofence_max_alt_triggered
-			    || geofence.geofence_custom_fence_triggered) {
+			if (geofence.geofence_emer_max_dist_triggered || geofence.geofence_emer_max_alt_triggered
+			    || geofence.geofence_emer_custom_fence_triggered) {
 				msg->failure_flags |= HL_FAILURE_FLAG_GEOFENCE;
 			}
 
@@ -350,12 +344,12 @@ private:
 		return false;
 	}
 
-	bool write_global_position(mavlink_high_latency2_t *msg)
+	bool write_global_position_if_updated(mavlink_high_latency2_t *msg)
 	{
 		vehicle_global_position_s global_pos;
 		vehicle_local_position_s local_pos;
 
-		if (_global_pos_sub.update(&global_pos) && _local_pos_sub.update(&local_pos)) {
+		if (_global_pos_sub.update(&global_pos) && _local_pos_sub.copy(&local_pos)) {
 			msg->latitude = global_pos.lat * 1e7;
 			msg->longitude = global_pos.lon * 1e7;
 
@@ -370,7 +364,20 @@ private:
 
 			msg->altitude = altitude;
 
-			msg->heading = static_cast<uint8_t>(math::degrees(matrix::wrap_2pi(local_pos.heading)) * 0.5f);
+			return true;
+		}
+
+		return false;
+	}
+
+	bool write_heading_if_updated(mavlink_high_latency2_t *msg)
+	{
+		vehicle_attitude_s attitude;
+
+		if (_attitude_sub.update(&attitude)) {
+
+			const matrix::Eulerf euler = matrix::Quatf(attitude.q);
+			msg->heading = static_cast<uint8_t>(math::degrees(matrix::wrap_2pi(euler.psi())) * 0.5f);
 
 			return true;
 		}
@@ -378,7 +385,7 @@ private:
 		return false;
 	}
 
-	bool write_mission_result(mavlink_high_latency2_t *msg)
+	bool write_mission_result_if_updated(mavlink_high_latency2_t *msg)
 	{
 		mission_result_s mission_result;
 
@@ -394,7 +401,7 @@ private:
 	{
 		tecs_status_s tecs_status;
 
-		if (_tecs_status_sub.update(&tecs_status)) {
+		if (_tecs_status_sub.copy(&tecs_status)) {
 			int16_t target_altitude;
 			convert_limit_safe(tecs_status.altitude_sp, target_altitude);
 			msg->target_altitude = target_altitude;
@@ -409,13 +416,18 @@ private:
 	{
 		vehicle_status_s status;
 
-		if (_status_sub.update(&status)) {
+		if (_status_sub.copy(&status)) {
 			health_report_s health_report;
 
 			if (_health_report_sub.copy(&health_report)) {
 				if ((health_report.arming_check_error_flags | health_report.health_error_flags) & (uint64_t)
 				    events::px4::enums::health_component_t::absolute_pressure) {
 					msg->failure_flags |= HL_FAILURE_FLAG_ABSOLUTE_PRESSURE;
+				}
+
+				if ((health_report.arming_check_error_flags | health_report.health_error_flags) & (uint64_t)
+				    events::px4::enums::health_component_t::differential_pressure) {
+					msg->failure_flags |= HL_FAILURE_FLAG_DIFFERENTIAL_PRESSURE;
 				}
 
 				if ((health_report.arming_check_error_flags | health_report.health_error_flags) & (uint64_t)
@@ -432,10 +444,6 @@ private:
 				    events::px4::enums::health_component_t::magnetometer) {
 					msg->failure_flags |= HL_FAILURE_FLAG_3D_MAG;
 				}
-			}
-
-			if (status.failure_detector_status & vehicle_status_s::FAILURE_MOTOR) {
-				msg->failure_flags |= HL_FAILURE_FLAG_ENGINE;
 			}
 
 			// flight mode
@@ -472,11 +480,26 @@ private:
 		return false;
 	}
 
+	bool write_failure_detector_status(mavlink_high_latency2_t *msg)
+	{
+		failure_detector_status_s fd_status;
+
+		if (_failure_detector_status_sub.update(&fd_status)) {
+			if (fd_status.fd_motor) {
+				msg->failure_flags |= HL_FAILURE_FLAG_ENGINE;
+			}
+
+			return true;
+		}
+
+		return false;
+	}
+
 	bool write_wind(mavlink_high_latency2_t *msg)
 	{
 		wind_s wind;
 
-		if (_wind_sub.update(&wind)) {
+		if (_wind_sub.copy(&wind)) {
 			msg->wind_heading = static_cast<uint8_t>(math::degrees(matrix::wrap_2pi(atan2f(wind.windspeed_east,
 					    wind.windspeed_north))) * 0.5f);
 			return true;
@@ -499,18 +522,24 @@ private:
 		update_tecs_status();
 		update_battery_status();
 		update_local_position();
-		update_gps();
+		update_gnss();
 		update_vehicle_status();
 		update_wind();
+		update_vehicle_air_data();
 	}
 
 	void update_airspeed()
 	{
-		airspeed_s airspeed;
+		airspeed_validated_s airspeed_validated;
 
-		if (_airspeed_sub.update(&airspeed)) {
-			_airspeed.add_value(airspeed.indicated_airspeed_m_s, _update_rate_filtered);
-			_temperature.add_value(airspeed.air_temperature_celsius, _update_rate_filtered);
+		if (_airspeed_validated_sub.update(&airspeed_validated)) {
+			const bool airspeed_from_sensor = airspeed_validated.airspeed_source == airspeed_validated_s::SOURCE_SENSOR_1
+							  || airspeed_validated.airspeed_source == airspeed_validated_s::SOURCE_SENSOR_2
+							  || airspeed_validated.airspeed_source == airspeed_validated_s::SOURCE_SENSOR_3;
+
+			if (airspeed_from_sensor) {
+				_airspeed.add_value(airspeed_validated.calibrated_airspeed_m_s, _update_rate_filtered);
+			}
 		}
 	}
 
@@ -546,13 +575,13 @@ private:
 		}
 	}
 
-	void update_gps()
+	void update_gnss()
 	{
-		sensor_gps_s gps;
+		vehicle_gnss_s gnss;
 
-		if (_gps_sub.update(&gps)) {
-			_eph.add_value(gps.eph, _update_rate_filtered);
-			_epv.add_value(gps.epv, _update_rate_filtered);
+		if (_vehicle_gnss_sub.update(&gnss)) {
+			_eph.add_value(gnss.receiver.eph, _update_rate_filtered);
+			_epv.add_value(gnss.receiver.epv, _update_rate_filtered);
 		}
 	}
 
@@ -591,6 +620,15 @@ private:
 		}
 	}
 
+	void update_vehicle_air_data()
+	{
+		vehicle_air_data_s air_data;
+
+		if (_vehicle_air_data_sub.update(&air_data)) {
+			_temperature.add_value(air_data.ambient_temperature, _update_rate_filtered);
+		}
+	}
+
 	void set_default_values(mavlink_high_latency2_t &msg) const
 	{
 		msg.airspeed = 0;
@@ -624,7 +662,8 @@ private:
 
 	uORB::Subscription _vehicle_thrust_setpoint_0_sub{ORB_ID(vehicle_thrust_setpoint), 0};
 	uORB::Subscription _vehicle_thrust_setpoint_1_sub{ORB_ID(vehicle_thrust_setpoint), 1};
-	uORB::Subscription _airspeed_sub{ORB_ID(airspeed)};
+	uORB::Subscription _airspeed_validated_sub{ORB_ID(airspeed_validated)};
+	uORB::Subscription _attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _attitude_sp_sub{ORB_ID(vehicle_attitude_setpoint)};
 	uORB::Subscription _estimator_selector_status_sub{ORB_ID(estimator_selector_status)};
 	uORB::Subscription _estimator_status_sub{ORB_ID(estimator_status)};
@@ -632,13 +671,15 @@ private:
 	uORB::Subscription _geofence_sub{ORB_ID(geofence_result)};
 	uORB::Subscription _global_pos_sub{ORB_ID(vehicle_global_position)};
 	uORB::Subscription _local_pos_sub{ORB_ID(vehicle_local_position)};
-	uORB::Subscription _gps_sub{ORB_ID(vehicle_gps_position)};
+	uORB::Subscription _vehicle_gnss_sub{ORB_ID(vehicle_gnss)};
 	uORB::Subscription _mission_result_sub{ORB_ID(mission_result)};
 	uORB::Subscription _status_sub{ORB_ID(vehicle_status)};
+	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
 	uORB::Subscription _failsafe_flags_sub{ORB_ID(failsafe_flags)};
 	uORB::Subscription _tecs_status_sub{ORB_ID(tecs_status)};
 	uORB::Subscription _wind_sub{ORB_ID(wind)};
 	uORB::Subscription _health_report_sub{ORB_ID(health_report)};
+	uORB::Subscription _vehicle_air_data_sub{ORB_ID(vehicle_air_data)};
 
 	SimpleAnalyzer _airspeed;
 	SimpleAnalyzer _airspeed_sp;
@@ -654,7 +695,7 @@ private:
 	hrt_abstime _last_update_time{0};
 	float _update_rate_filtered{0};
 
-	PerBatteryData _batteries[battery_status_s::MAX_INSTANCES] {0, 1, 2, 3};
+	PerBatteryData _batteries[battery_status_s::MAX_INSTANCES] {0, 1, 2};
 };
 
 #endif // HIGH_LATENCY2_HPP

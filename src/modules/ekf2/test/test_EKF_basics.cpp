@@ -103,11 +103,13 @@ TEST_F(EkfBasicsTest, initialControlMode)
 	// THEN: EKF control status should be reasonable
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().tilt_align);
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().yaw_align);
-	EXPECT_EQ(0, (int) _ekf->control_status_flags().gps);
+	EXPECT_EQ(0, (int) _ekf->control_status_flags().gnss_pos);
+	EXPECT_EQ(0, (int) _ekf->control_status_flags().gnss_vel);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().opt_flow);
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().mag_hdg);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_3D);
-	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_dec);
+	EXPECT_EQ(1, (int) _ekf->control_status_flags().mag);
+	EXPECT_EQ(1, (int) _ekf->control_status_flags().mag_dec);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().in_air);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().wind);
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().baro_hgt);
@@ -122,7 +124,7 @@ TEST_F(EkfBasicsTest, initialControlMode)
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_fault);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().gnd_effect);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().rng_stuck);
-	EXPECT_EQ(0, (int) _ekf->control_status_flags().gps_yaw);
+	EXPECT_EQ(0, (int) _ekf->control_status_flags().gnss_yaw);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_aligned_in_flight);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().ev_vel);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().synthetic_mag_z);
@@ -157,11 +159,13 @@ TEST_F(EkfBasicsTest, gpsFusion)
 	// THEN: EKF should fuse GPS, but no other position sensor
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().tilt_align);
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().yaw_align);
-	EXPECT_EQ(1, (int) _ekf->control_status_flags().gps);
+	EXPECT_EQ(1, (int) _ekf->control_status_flags().gnss_pos);
+	EXPECT_EQ(1, (int) _ekf->control_status_flags().gnss_vel);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().opt_flow);
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().mag_hdg);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_3D);
-	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_dec);
+	EXPECT_EQ(1, (int) _ekf->control_status_flags().mag);
+	EXPECT_EQ(1, (int) _ekf->control_status_flags().mag_dec);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().in_air);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().wind);
 	EXPECT_EQ(1, (int) _ekf->control_status_flags().baro_hgt);
@@ -176,10 +180,43 @@ TEST_F(EkfBasicsTest, gpsFusion)
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_fault);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().gnd_effect);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().rng_stuck);
-	EXPECT_EQ(0, (int) _ekf->control_status_flags().gps_yaw);
+	EXPECT_EQ(0, (int) _ekf->control_status_flags().gnss_yaw);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().mag_aligned_in_flight);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().ev_vel);
 	EXPECT_EQ(0, (int) _ekf->control_status_flags().synthetic_mag_z);
+}
+
+TEST_F(EkfBasicsTest, gravityIsStandardBeforeGlobalPosition)
+{
+	// GIVEN: an initialized EKF with IMU/baro/mag but NO GPS (no global position yet)
+	// THEN: the prediction gravity stays at the standard constant default
+	EXPECT_FLOAT_EQ(_ekf->getGravityMss(), CONSTANTS_ONE_G);
+}
+
+TEST_F(EkfBasicsTest, gravityUpdatesNearEquator)
+{
+	// GIVEN: GPS fixed within 1 deg of the equator
+	_sensor_simulator.setGpsLatitude(0.5);
+	_sensor_simulator.startGps();
+	_sensor_simulator.runSeconds(11);
+
+	// THEN: gravity is evaluated at the first known latitude, however close to the equator
+	ASSERT_EQ(1, (int) _ekf->control_status_flags().gnss_pos);
+	EXPECT_FLOAT_EQ(_ekf->getGravityMss(), LatLonAlt::Wgs84::gravity(math::radians(0.5)));
+	EXPECT_LT(_ekf->getGravityMss(), CONSTANTS_ONE_G - 0.02f);
+}
+
+TEST_F(EkfBasicsTest, gravityUpdatesAtHighLatitude)
+{
+	// GIVEN: GPS fixed at the simulator default latitude (47.3566094 deg)
+	_sensor_simulator.startGps();
+	_sensor_simulator.runSeconds(11);
+
+	// THEN: gravity is re-evaluated to the latitude-dependent Somigliana value
+	ASSERT_EQ(1, (int) _ekf->control_status_flags().gnss_pos);
+	EXPECT_FLOAT_EQ(_ekf->getGravityMss(), LatLonAlt::Wgs84::gravity(math::radians(47.3566094)));
+	// and it has moved measurably away from the standard constant
+	EXPECT_GT(fabsf(_ekf->getGravityMss() - CONSTANTS_ONE_G), 1e-3f);
 }
 
 TEST_F(EkfBasicsTest, accelBiasEstimation)
@@ -190,8 +227,8 @@ TEST_F(EkfBasicsTest, accelBiasEstimation)
 
 	_sensor_simulator.startGps();
 	_sensor_simulator.setImuBias(accel_bias_sim, Vector3f(0.0f, 0.0f, 0.0f));
-	_ekf->set_min_required_gps_health_time(1e6);
-	_sensor_simulator.runSeconds(30);
+	_sensor_simulator._gps.setMinRequiredGnssHealthTime(1e6);
+	_sensor_simulator.runSeconds(60);
 
 	const Vector3f pos = _ekf->getPosition();
 	const Vector3f vel = _ekf->getVelocity();
@@ -217,19 +254,22 @@ TEST_F(EkfBasicsTest, reset_ekf_global_origin_gps_initialized)
 	_altitude_new  = 100.0;
 
 	_sensor_simulator.startGps();
-	_ekf->set_min_required_gps_health_time(1e6);
-	_sensor_simulator.runSeconds(1);
+	_ekf_wrapper.enableGpsHeightFusion();
 
 	_sensor_simulator.setGpsLatitude(_latitude_new);
 	_sensor_simulator.setGpsLongitude(_longitude_new);
 	_sensor_simulator.setGpsAltitude(_altitude_new);
+	_sensor_simulator._gps.setMinRequiredGnssHealthTime(1e6);
+	_sensor_simulator.runSeconds(1);
 	_sensor_simulator.runSeconds(5);
 
 	_ekf->getEkfGlobalOrigin(_origin_time, _latitude, _longitude, _altitude);
 
 	EXPECT_DOUBLE_EQ(_latitude, _latitude_new);
 	EXPECT_DOUBLE_EQ(_longitude, _longitude_new);
-	EXPECT_NEAR(_altitude, _altitude_new, 0.01f);
+
+	// In baro height ref the origin is set using baro data and not GNSS altitude
+	EXPECT_NEAR(_altitude, _sensor_simulator._baro.getData(), 0.01f);
 
 	// Note: we cannot reset too far since the local position is limited to 1e6m
 	_latitude_new  = 14.0000005;
@@ -259,13 +299,17 @@ TEST_F(EkfBasicsTest, reset_ekf_global_origin_gps_initialized)
 
 TEST_F(EkfBasicsTest, reset_ekf_global_origin_gps_uninitialized)
 {
-	_ekf->getEkfGlobalOrigin(_origin_time, _latitude_new, _longitude_new, _altitude_new);
+	_ekf->getEkfGlobalOrigin(_origin_time, _latitude, _longitude, _altitude);
 
 	EXPECT_DOUBLE_EQ(_latitude, _latitude_new);
 	EXPECT_DOUBLE_EQ(_longitude, _longitude_new);
-	EXPECT_FLOAT_EQ(_altitude, _altitude_new);
+
+	// In baro height ref the origin is set using baro data and not GNSS altitude
+	EXPECT_NEAR(_altitude, _sensor_simulator._baro.getData(), 0.01f);
 
 	EXPECT_FALSE(_ekf->global_origin_valid());
+
+	const uint8_t pos_reset_count_prev = _ekf->get_posNE_reset_count();
 
 	_latitude_new  = 45.0000005;
 	_longitude_new = 111.0000005;
@@ -281,9 +325,16 @@ TEST_F(EkfBasicsTest, reset_ekf_global_origin_gps_uninitialized)
 	// Global origin has been initialized but since there is no position aiding, the global
 	// position is still not valid
 	EXPECT_TRUE(_ekf->global_origin_valid());
-	EXPECT_FALSE(_ekf->global_position_is_valid());
+	EXPECT_FALSE(_ekf->isGlobalHorizontalPositionValid());
+
+	// The global position is placed at the origin without reporting a local position reset
+	EXPECT_EQ(_ekf->get_posNE_reset_count(), pos_reset_count_prev);
+	EXPECT_NEAR(_ekf->getLatLonAlt().latitude_deg(), _latitude_new, 1e-5);
 
 	_sensor_simulator.runSeconds(1);
+
+	// Gravity is evaluated at the origin latitude, not at lat/lon (0, 0)
+	EXPECT_NEAR(_ekf->getGravityMss(), LatLonAlt::Wgs84::gravity(math::radians(_latitude_new)), 1e-4f);
 
 	// After the change of origin, the pos and vel innovations should stay small
 	EXPECT_NEAR(_ekf->aid_src_gnss_pos().test_ratio[0], 0.f, 0.05f);
@@ -305,21 +356,26 @@ TEST_F(EkfBasicsTest, global_position_from_local_ev)
 	_sensor_simulator.runSeconds(1);
 
 	// THEN; since there is no origin, only the local position can be valid
-	EXPECT_TRUE(_ekf->local_position_is_valid());
+	EXPECT_TRUE(_ekf->isLocalHorizontalPositionValid());
 	EXPECT_FALSE(_ekf->global_origin_valid());
-	EXPECT_FALSE(_ekf->global_position_is_valid());
+	EXPECT_FALSE(_ekf->isGlobalHorizontalPositionValid());
 
 	_latitude_new  = 45.0000005;
 	_longitude_new = 111.0000005;
 	_altitude_new  = 1500.0;
+
+	const uint8_t pos_reset_count_prev = _ekf->get_posNE_reset_count();
 
 	// BUT WHEN: the global origin is set (manually)
 	_ekf->setEkfGlobalOrigin(_latitude_new, _longitude_new, _altitude_new);
 
 	// THEN: local and global positions are valid
 	EXPECT_TRUE(_ekf->global_origin_valid());
-	EXPECT_TRUE(_ekf->global_position_is_valid());
-	EXPECT_TRUE(_ekf->local_position_is_valid());
+	EXPECT_TRUE(_ekf->isGlobalHorizontalPositionValid());
+	EXPECT_TRUE(_ekf->isLocalHorizontalPositionValid());
+
+	// AND: the local position did not move, so no reset is reported
+	EXPECT_EQ(_ekf->get_posNE_reset_count(), pos_reset_count_prev);
 }
 
 TEST_F(EkfBasicsTest, global_position_from_opt_flow)
@@ -328,7 +384,7 @@ TEST_F(EkfBasicsTest, global_position_from_opt_flow)
 	const float max_flow_rate = 5.f;
 	const float min_ground_distance = 0.f;
 	const float max_ground_distance = 50.f;
-	_ekf->set_optical_flow_limits(max_flow_rate, min_ground_distance, max_ground_distance);
+	_ekf->flowSource(0).setLimits(max_flow_rate, min_ground_distance, max_ground_distance);
 	_sensor_simulator.startFlow();
 	_ekf_wrapper.enableFlowFusion();
 	_sensor_simulator.startRangeFinder();
@@ -336,9 +392,9 @@ TEST_F(EkfBasicsTest, global_position_from_opt_flow)
 	_sensor_simulator.runSeconds(1);
 
 	// THEN; since there is no origin, only the local position can be valid
-	EXPECT_TRUE(_ekf->local_position_is_valid());
+	EXPECT_TRUE(_ekf->isLocalHorizontalPositionValid());
 	EXPECT_FALSE(_ekf->global_origin_valid());
-	EXPECT_FALSE(_ekf->global_position_is_valid());
+	EXPECT_FALSE(_ekf->isGlobalHorizontalPositionValid());
 
 	_latitude_new  = 45.0000005;
 	_longitude_new = 111.0000005;
@@ -349,8 +405,8 @@ TEST_F(EkfBasicsTest, global_position_from_opt_flow)
 
 	// THEN: local and global positions are valid
 	EXPECT_TRUE(_ekf->global_origin_valid());
-	EXPECT_TRUE(_ekf->global_position_is_valid());
-	EXPECT_TRUE(_ekf->local_position_is_valid());
+	EXPECT_TRUE(_ekf->isGlobalHorizontalPositionValid());
+	EXPECT_TRUE(_ekf->isLocalHorizontalPositionValid());
 }
 
 // TODO: Add sampling tests

@@ -39,6 +39,10 @@
 
 #pragma once
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 /*****************************************************************************
  * Generic bootloader functions.
  */
@@ -65,6 +69,20 @@ extern void jump_to_app(void);
 extern void bootloader(unsigned timeout);
 extern void delay(unsigned msec);
 
+#ifdef BOOTLOADER_USE_TOC
+/*
+ * Override the buffer that jump_to_app() feeds to find_toc(). By default
+ * the TOC is expected to sit at APP_LOAD_ADDRESS in a memory-mapped XIP
+ * flash window (buffer = APP_LOAD_ADDRESS, length = BOARD_FLASH_SIZE).
+ *
+ * Boards that stage the TOC into a RAM scratch buffer (e.g. because the
+ * PX4 image is loaded from mass storage) should call this once, before
+ * jump_to_app() or the bootloader() protocol loop, to point find_toc()
+ * at the staged copy. The pointer must remain valid until the jump.
+ */
+extern void bl_set_toc_buffer(const void *buf, size_t len);
+#endif
+
 #define BL_WAIT_MAGIC 0x19710317    /* magic number in PWR regs to wait in bootloader */
 
 /* generic timers */
@@ -87,13 +105,8 @@ extern int buf_get(void);
 #define LED_ACTIVITY  1
 #define LED_BOOTLOADER  2
 
-#ifdef BOOT_DELAY_ADDRESS
-# define BOOT_DELAY_SIGNATURE1  0x92c2ecff
-# define BOOT_DELAY_SIGNATURE2  0xc5057d5d
-# define BOOT_DELAY_MAX   30
-#endif
-
 #define MAX_DES_LENGTH 20
+#define MAX_VERSION_LENGTH 32
 
 #define arraySize(a) (sizeof((a))/sizeof(((a)[0])))
 extern void led_on(unsigned led);
@@ -105,7 +118,7 @@ extern void board_deinit(void);
 extern uint32_t board_get_devices(void);
 extern void clock_deinit(void);
 extern uint32_t flash_func_sector_size(unsigned sector);
-extern void flash_func_erase_sector(unsigned sector);
+extern void flash_func_erase_sector(unsigned sector, bool force);
 extern void flash_func_write_word(uintptr_t address, uint32_t word);
 extern uint32_t flash_func_read_word(uintptr_t address);
 extern uint32_t flash_func_read_otp(uintptr_t address);
@@ -120,6 +133,8 @@ void arch_systic_deinit(void);
 extern uint32_t get_mcu_id(void);
 int get_mcu_desc(int max, uint8_t *revstr);
 extern int check_silicon(void);
+
+int get_version(int max, uint8_t *version_str);
 
 /*****************************************************************************
  * Interface in/output.

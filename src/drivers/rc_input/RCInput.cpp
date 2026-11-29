@@ -40,6 +40,8 @@
 
 using namespace time_literals;
 
+ModuleBase::Descriptor RCInput::desc{task_spawn, custom_command, print_usage};
+
 constexpr char const *RCInput::RC_SCAN_STRING[];
 
 RCInput::RCInput(const char *device) :
@@ -108,6 +110,18 @@ RCInput::init()
 #ifdef GPIO_PPM_IN
 	// disable CPPM input by mapping it away from the timer capture input
 	px4_arch_unconfiggpio(GPIO_PPM_IN);
+
+#ifdef RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX
+
+	// If we use the same STM32 pin for PPM input as well as serial input, we
+	// need to configure the serial port, as long as we're actually using that
+	// serial device.
+	if (strcmp(_device, RC_SERIAL_PORT) == 0) {
+		px4_arch_configgpio(RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX);
+	}
+
+#endif // RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX
+
 #endif // GPIO_PPM_IN
 
 	rc_io_invert(false);
@@ -169,8 +183,8 @@ RCInput::task_spawn(int argc, char *argv[])
 			return PX4_ERROR;
 		}
 
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		instance->ScheduleOnInterval(_current_update_interval);
 
@@ -191,7 +205,7 @@ RCInput::task_spawn(int argc, char *argv[])
 	return PX4_ERROR;
 }
 
-void
+int32_t
 RCInput::fill_rc_in(uint16_t raw_rc_count_local,
 		    uint16_t raw_rc_values_local[input_rc_s::RC_INPUT_MAX_CHANNELS],
 		    hrt_abstime now, bool frame_drop, bool failsafe,
@@ -223,14 +237,16 @@ RCInput::fill_rc_in(uint16_t raw_rc_count_local,
 
 	/* fake rssi if no value was provided */
 	if (rssi == -1) {
-		if ((_param_rc_rssi_pwm_chan.get() > 0) && (_param_rc_rssi_pwm_chan.get() < _input_rc.channel_count)) {
+		if ((_param_rc_rssi_pwm_chan.get() > 0) && (_param_rc_rssi_pwm_chan.get() <= _input_rc.channel_count)) {
 			const int32_t rssi_pwm_chan = _param_rc_rssi_pwm_chan.get();
 			const int32_t rssi_pwm_min = _param_rc_rssi_pwm_min.get();
 			const int32_t rssi_pwm_max = _param_rc_rssi_pwm_max.get();
 
 			// get RSSI from input channel
-			int rc_rssi = ((_input_rc.values[rssi_pwm_chan - 1] - rssi_pwm_min) * 100) / (rssi_pwm_max - rssi_pwm_min);
-			_input_rc.rssi = math::constrain(rc_rssi, 0, 100);
+			if (rssi_pwm_max > rssi_pwm_min) {
+				int rc_rssi = ((_input_rc.values[rssi_pwm_chan - 1] - rssi_pwm_min) * 100) / (rssi_pwm_max - rssi_pwm_min);
+				_input_rc.rssi = math::constrain(rc_rssi, 0, 100);
+			}
 
 		} else if (_analog_rc_rssi_stable) {
 			// set RSSI if analog RSSI input is present
@@ -262,6 +278,8 @@ RCInput::fill_rc_in(uint16_t raw_rc_count_local,
 	_input_rc.rc_lost = (valid_chans == 0);
 	_input_rc.rc_lost_frame_count = frame_drops;
 	_input_rc.rc_total_frame_count = 0;
+
+	return valid_chans;
 }
 
 void RCInput::set_rc_scan_state(RC_SCAN newState)
@@ -282,6 +300,11 @@ void RCInput::set_rc_scan_state(RC_SCAN newState)
 
 	_rc_scan_begin = 0;
 	_rc_scan_locked = false;
+
+	// All decoders share rc_decode_buf, so a frame a decoder was in the middle of when the
+	// scan moved on has since been overwritten by the others. Start the next one clean.
+	st24_reset();
+	sumd_reset();
 }
 
 void RCInput::rc_io_invert(bool invert)
@@ -302,10 +325,29 @@ void RCInput::rc_io_invert(bool invert)
 	}
 }
 
+void  RCInput::swap_rx_tx()
+{
+#if defined(RC_SERIAL_SWAP_USING_SINGLEWIRE)
+	int rv = -ENOTTY;
+#  if defined(TIOCSSWAP)
+	rv = ioctl(_rcs_fd, TIOCSSWAP, SER_SWAP_ENABLED);
+#  endif // TIOCSSWAP
+#  ifdef TIOCSSINGLEWIRE
+
+	if (rv != OK) {
+		ioctl(_rcs_fd, TIOCSSINGLEWIRE, SER_SINGLEWIRE_ENABLED);
+	}
+
+#  else
+	UNUSED(rv);
+#  endif // TIOCSSINGLEWIRE
+#endif // RC_SERIAL_SWAP_USING_SINGLEWIRE
+}
+
 void RCInput::Run()
 {
 	if (should_exit()) {
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -315,7 +357,7 @@ void RCInput::Run()
 
 		} else {
 			PX4_ERR("init failed");
-			exit_and_cleanup();
+			exit_and_cleanup(desc);
 		}
 
 	} else {
@@ -353,25 +395,29 @@ void RCInput::Run()
 #if defined(SPEKTRUM_POWER)
 
 				if (!_rc_scan_locked && !_armed) {
-					if ((int)vcmd.param1 == 0) {
+					if ((int)vcmd.param1 == vehicle_command_s::RC_TYPE_SPEKTRUM) {
 						// DSM binding command
 						int dsm_bind_mode = (int)vcmd.param2;
 
 						int dsm_bind_pulses = 0;
 
-						if (dsm_bind_mode == 0) {
+						if (dsm_bind_mode == vehicle_command_s::RC_SUB_TYPE_SPEKTRUM_DSM2) {
 							dsm_bind_pulses = DSM2_BIND_PULSES;
 
-						} else if (dsm_bind_mode == 1) {
+						} else if (dsm_bind_mode == vehicle_command_s::RC_SUB_TYPE_SPEKTRUM_DSMX) {
 							dsm_bind_pulses = DSMX_BIND_PULSES;
 
-						} else {
+						} else if (dsm_bind_mode == vehicle_command_s::RC_SUB_TYPE_SPEKTRUM_DSMX8) {
 							dsm_bind_pulses = DSMX8_BIND_PULSES;
+
+						} else {
+							PX4_WARN("invalid Spektrum bind sub-type: %d", dsm_bind_mode);
+							cmd_ret = vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED;
 						}
 
-						bind_spektrum(dsm_bind_pulses);
-
-						cmd_ret = vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED;
+						if (dsm_bind_pulses > 0 && bind_spektrum(dsm_bind_pulses)) {
+							cmd_ret = vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED;
+						}
 					}
 
 				} else {
@@ -475,9 +521,12 @@ void RCInput::Run()
 					if (rc_updated) {
 						// we have a new SBUS frame. Publish it.
 						_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_SBUS;
-						fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
-							   sbus_frame_drop, sbus_failsafe, frame_drops);
-						_rc_scan_locked = true;
+						int32_t valid_chans = fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
+										 sbus_frame_drop, sbus_failsafe, frame_drops);
+
+						if (valid_chans > 0) {
+							_rc_scan_locked = true;
+						}
 					}
 				}
 
@@ -494,6 +543,7 @@ void RCInput::Run()
 				_rc_scan_begin = cycle_timestamp;
 				// Configure serial port for DSM
 				dsm_config(_rcs_fd);
+				swap_rx_tx();
 
 				// flush serial buffer and any existing buffered data
 				tcflush(_rcs_fd, TCIOFLUSH);
@@ -513,9 +563,12 @@ void RCInput::Run()
 					if (rc_updated) {
 						// we have a new DSM frame. Publish it.
 						_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_DSM;
-						fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
-							   false, false, frame_drops, dsm_rssi);
-						_rc_scan_locked = true;
+						int32_t valid_chans = fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
+										 false, false, frame_drops, dsm_rssi);
+
+						if (valid_chans > 0) {
+							_rc_scan_locked = true;
+						}
 					}
 				}
 
@@ -531,6 +584,7 @@ void RCInput::Run()
 				_rc_scan_begin = cycle_timestamp;
 				// Configure serial port for DSM
 				dsm_config(_rcs_fd);
+				swap_rx_tx();
 
 				// flush serial buffer and any existing buffered data
 				tcflush(_rcs_fd, TCIOFLUSH);
@@ -559,9 +613,12 @@ void RCInput::Run()
 						if (lost_count == 0) {
 							// we have a new ST24 frame. Publish it.
 							_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_ST24;
-							fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
-								   false, false, frame_drops, st24_rssi);
-							_rc_scan_locked = true;
+							int32_t valid_chans = fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
+											 false, false, frame_drops, st24_rssi);
+
+							if (valid_chans > 0) {
+								_rc_scan_locked = true;
+							}
 
 						} else {
 							// if the lost count > 0 means that there is an RC loss
@@ -582,6 +639,7 @@ void RCInput::Run()
 				_rc_scan_begin = cycle_timestamp;
 				// Configure serial port for DSM
 				dsm_config(_rcs_fd);
+				swap_rx_tx();
 
 				// flush serial buffer and any existing buffered data
 				tcflush(_rcs_fd, TCIOFLUSH);
@@ -607,9 +665,12 @@ void RCInput::Run()
 					if (rc_updated) {
 						// we have a new SUMD frame. Publish it.
 						_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_SUMD;
-						fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
-							   false, sumd_failsafe, frame_drops, sumd_rssi);
-						_rc_scan_locked = true;
+						int32_t valid_chans = fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp,
+										 false, sumd_failsafe, frame_drops, sumd_rssi);
+
+						if (valid_chans > 0) {
+							_rc_scan_locked = true;
+						}
 					}
 				}
 
@@ -625,6 +686,15 @@ void RCInput::Run()
 #ifdef HRT_PPM_CHANNEL
 			if (_rc_scan_begin == 0) {
 				_rc_scan_begin = cycle_timestamp;
+
+#ifdef RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX
+
+				if (strcmp(_device, RC_SERIAL_PORT) == 0) {
+					px4_arch_unconfiggpio(RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX);
+				}
+
+#endif // RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX
+
 				// Configure timer input pin for CPPM
 				px4_arch_configgpio(GPIO_PPM_IN);
 
@@ -635,8 +705,12 @@ void RCInput::Run()
 					// we have a new PPM frame. Publish it.
 					rc_updated = true;
 					_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_PPM;
-					fill_rc_in(ppm_decoded_channels, ppm_buffer, cycle_timestamp, false, false, 0);
-					_rc_scan_locked = true;
+					int32_t valid_chans = fill_rc_in(ppm_decoded_channels, ppm_buffer, cycle_timestamp, false, false, 0);
+
+					if (valid_chans > 0) {
+						_rc_scan_locked = true;
+					}
+
 					_input_rc.rc_ppm_frame_length = ppm_frame_length;
 					_input_rc.timestamp_last_signal = ppm_last_valid_decode;
 				}
@@ -644,6 +718,15 @@ void RCInput::Run()
 			} else {
 				// disable CPPM input by mapping it away from the timer capture input
 				px4_arch_unconfiggpio(GPIO_PPM_IN);
+
+#ifdef RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX
+
+				if (strcmp(_device, RC_SERIAL_PORT) == 0) {
+					px4_arch_configgpio(RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX);
+				}
+
+#endif // RC_SERIAL_PORT_SHARED_PPM_PIN_GPIO_RX
+
 				// Scan the next protocol
 				set_rc_scan_state(RC_SCAN_CRSF);
 			}
@@ -660,6 +743,7 @@ void RCInput::Run()
 				_rc_scan_begin = cycle_timestamp;
 				// Configure serial port for CRSF
 				crsf_config(_rcs_fd);
+				swap_rx_tx();
 
 				// flush serial buffer and any existing buffered data
 				tcflush(_rcs_fd, TCIOFLUSH);
@@ -676,7 +760,7 @@ void RCInput::Run()
 					if (rc_updated) {
 						// we have a new CRSF frame. Publish it.
 						_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_CRSF;
-						fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp, false, false, 0);
+						int32_t valid_chans = fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp, false, false, 0);
 
 						// on Pixhawk (-related) boards we cannot write to the RC UART
 						// another option is to use a different UART port
@@ -688,7 +772,9 @@ void RCInput::Run()
 
 #endif /* BOARD_SUPPORTS_RC_SERIAL_PORT_OUTPUT */
 
-						_rc_scan_locked = true;
+						if (valid_chans > 0) {
+							_rc_scan_locked = true;
+						}
 
 						if (_crsf_telemetry) {
 							_crsf_telemetry->update(cycle_timestamp);
@@ -708,6 +794,7 @@ void RCInput::Run()
 				_rc_scan_begin = cycle_timestamp;
 				// Configure serial port for GHST
 				ghst_config(_rcs_fd);
+				swap_rx_tx();
 
 				// flush serial buffer and any existing buffered data
 				tcflush(_rcs_fd, TCIOFLUSH);
@@ -718,14 +805,15 @@ void RCInput::Run()
 
 				// parse new data
 				if (newBytes > 0) {
-					int8_t ghst_rssi = -1;
-					rc_updated = ghst_parse(cycle_timestamp, &_rcs_buf[0], newBytes, &_raw_rc_values[0], &ghst_rssi,
+					ghstLinkStatistics_t link_stats = { .rssi_pct = -1, .rssi_dbm = NAN, .link_quality = 0 };
+
+					rc_updated = ghst_parse(cycle_timestamp, &_rcs_buf[0], newBytes, &_raw_rc_values[0], &link_stats,
 								&_raw_rc_count, input_rc_s::RC_INPUT_MAX_CHANNELS);
 
 					if (rc_updated) {
 						// we have a new GHST frame. Publish it.
 						_input_rc.input_source = input_rc_s::RC_INPUT_SOURCE_PX4FMU_GHST;
-						fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp, false, false, 0, ghst_rssi);
+						int32_t valid_chans = fill_rc_in(_raw_rc_count, _raw_rc_values, cycle_timestamp, false, false, 0, link_stats.rssi_pct);
 
 						// ghst telemetry works on fmu-v5
 						// on other Pixhawk (-related) boards we cannot write to the RC UART
@@ -738,7 +826,9 @@ void RCInput::Run()
 
 #endif /* BOARD_SUPPORTS_RC_SERIAL_PORT_OUTPUT */
 
-						_rc_scan_locked = true;
+						if (valid_chans > 0) {
+							_rc_scan_locked = true;
+						}
 
 						if (_ghst_telemetry) {
 							_ghst_telemetry->update(cycle_timestamp);
@@ -842,7 +932,7 @@ int RCInput::custom_command(int argc, char *argv[])
 #endif /* SPEKTRUM_POWER */
 
 	/* start the FMU if not running */
-	if (!is_running()) {
+	if (!is_running(desc)) {
 		int ret = RCInput::task_spawn(argc, argv);
 
 		if (ret) {
@@ -941,6 +1031,7 @@ This module does the RC input parsing and auto-selecting the method. Supported m
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("rc_input", "driver");
+	PRINT_MODULE_USAGE_SUBCATEGORY("radio_control");
 	PRINT_MODULE_USAGE_COMMAND("start");
 	PRINT_MODULE_USAGE_PARAM_STRING('d', "/dev/ttyS3", "<file:dev>", "RC device", true);
 
@@ -955,5 +1046,5 @@ This module does the RC input parsing and auto-selecting the method. Supported m
 
 extern "C" __EXPORT int rc_input_main(int argc, char *argv[])
 {
-	return RCInput::main(argc, argv);
+	return ModuleBase::main(RCInput::desc, argc, argv);
 }

@@ -42,8 +42,8 @@
 
 const char *const UavcanAirspeedBridge::NAME = "airspeed";
 
-UavcanAirspeedBridge::UavcanAirspeedBridge(uavcan::INode &node) :
-	UavcanSensorBridgeBase("uavcan_airspeed", ORB_ID(airspeed)),
+UavcanAirspeedBridge::UavcanAirspeedBridge(uavcan::INode &node, NodeInfoPublisher *node_info_publisher) :
+	UavcanSensorBridgeBase("uavcan_airspeed", ORB_ID(airspeed), node_info_publisher),
 	_sub_ias_data(node),
 	_sub_tas_data(node),
 	_sub_oat_data(node)
@@ -102,9 +102,15 @@ UavcanAirspeedBridge::ias_sub_cb(const
 	 * The proper solution is to be developed.
 	 */
 	report.timestamp   		= hrt_absolute_time();
+	report.device_id		= make_uavcan_device_id(msg);
 	report.indicated_airspeed_m_s   = msg.indicated_airspeed;
 	report.true_airspeed_m_s   	= _last_tas_m_s;
-	report.air_temperature_celsius 	= _last_outside_air_temp_k + atmosphere::kAbsoluteNullCelsius;
 
 	publish(msg.getSrcNodeID().get(), &report);
+
+	// Register device capability if not already done
+	if (_node_info_publisher != nullptr) {
+		_node_info_publisher->registerDeviceCapability(msg.getSrcNodeID().get(),
+				0, device_information_s::DEVICE_TYPE_AIRSPEED); // Device ID not defined for airspeed message
+	}
 }

@@ -74,25 +74,21 @@ enum class COMPARE_ERROR_LEVEL {
 	SILENT = 1,
 };
 
-
-#ifdef __PX4_QURT
-#define PARAM_PRINT PX4_INFO
-#else
-#define PARAM_PRINT PX4_INFO_RAW
-#endif
-
 static int 	do_save(const char *param_file_name);
 static int	do_save_default();
 static int 	do_load(const char *param_file_name);
 static int	do_import(const char *param_file_name = nullptr);
+static int	do_load_or_init(const char *backup_file_name);
 static int	do_show(const char *search_string, bool only_changed);
 static int	do_show_for_airframe();
 static int	do_show_all();
+static int	do_show_locked();
 static int	do_show_quiet(const char *param_name);
 static int	do_show_index(const char *index, bool used_index);
 static void	do_show_print(void *arg, param_t param);
 static void	do_show_print_for_airframe(void *arg, param_t param);
 static int	do_set(const char *name, const char *val, bool fail_on_not_found);
+static int	do_bitop(const char *name, const char *mask_str, bool set_bits, bool fail_on_not_found);
 static int	do_set_custom_default(const char *name, const char *val, bool silent_fail = false);
 static int	do_compare(const char *name, char *vals[], unsigned comparisons, enum COMPARE_OPERATOR cmd_op,
 			   enum COMPARE_ERROR_LEVEL err_level);
@@ -133,6 +129,9 @@ $ reboot
 	PRINT_MODULE_USAGE_ARG("<file>", "File name (use default if not given)", true);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("import", "Import params from a file");
 	PRINT_MODULE_USAGE_ARG("<file>", "File name (use default if not given)", true);
+	PRINT_MODULE_USAGE_COMMAND_DESCR("load-or-init",
+					 "Load params from storage; if blank, seed from a backup file or defaults and persist");
+	PRINT_MODULE_USAGE_ARG("<backup_file>", "Backup file to seed from when storage is blank", true);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("save", "Save params to a file");
 	PRINT_MODULE_USAGE_ARG("<file>", "File name (use default if not given)", true);
 
@@ -145,6 +144,7 @@ $ reboot
 	PRINT_MODULE_USAGE_COMMAND_DESCR("show", "Show parameter values");
 	PRINT_MODULE_USAGE_PARAM_FLAG('a', "Show all parameters (not just used)", true);
 	PRINT_MODULE_USAGE_PARAM_FLAG('c', "Show only changed params (unused too)", true);
+	PRINT_MODULE_USAGE_PARAM_FLAG('l', "Show only locked (read-only) params", true);
 	PRINT_MODULE_USAGE_PARAM_FLAG('q', "quiet mode, print only param value (name needs to be exact)", true);
 	PRINT_MODULE_USAGE_ARG("<filter>", "Filter by param name (wildcard at end allowed, eg. sys_*)", true);
 
@@ -154,6 +154,14 @@ $ reboot
 
 	PRINT_MODULE_USAGE_COMMAND_DESCR("set", "Set parameter to a value");
 	PRINT_MODULE_USAGE_ARG("<param_name> <value>", "Parameter name and value to set", false);
+	PRINT_MODULE_USAGE_ARG("fail", "If provided, let the command fail if param is not found", true);
+
+	PRINT_MODULE_USAGE_COMMAND_DESCR("bitset", "Set bits of an int32 parameter (param |= mask)");
+	PRINT_MODULE_USAGE_ARG("<param_name> <mask>", "Parameter name and bitmask (decimal or 0x hex)", false);
+	PRINT_MODULE_USAGE_ARG("fail", "If provided, let the command fail if param is not found", true);
+
+	PRINT_MODULE_USAGE_COMMAND_DESCR("bitclear", "Clear bits of an int32 parameter (param &= ~mask)");
+	PRINT_MODULE_USAGE_ARG("<param_name> <mask>", "Parameter name and bitmask (decimal or 0x hex)", false);
 	PRINT_MODULE_USAGE_ARG("fail", "If provided, let the command fail if param is not found", true);
 
 	PRINT_MODULE_USAGE_COMMAND_DESCR("set-default", "Set parameter default to a value");
@@ -186,6 +194,8 @@ $ reboot
 	PRINT_MODULE_USAGE_ARG("<index>", "Index: an integer >= 0", false);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("find", "Show index of a param");
 	PRINT_MODULE_USAGE_ARG("<param>", "param name", false);
+
+	PRINT_MODULE_USAGE_COMMAND_DESCR("lock", "Lock read-only params (reject future set/reset)");
 }
 
 int
@@ -224,6 +234,15 @@ param_main(int argc, char *argv[])
 
 			} else {
 				return do_import();
+			}
+		}
+
+		if (!strcmp(argv[1], "load-or-init")) {
+			if (argc >= 3) {
+				return do_load_or_init(argv[2]);
+
+			} else {
+				return do_load_or_init(nullptr);
 			}
 		}
 
@@ -275,6 +294,9 @@ param_main(int argc, char *argv[])
 				} else if (!strcmp(argv[2], "-a")) {
 					return do_show_all();
 
+				} else if (!strcmp(argv[2], "-l")) {
+					return do_show_locked();
+
 				} else if (!strcmp(argv[2], "-q")) {
 					if (argc >= 4) {
 						return do_show_quiet(argv[3]);
@@ -311,6 +333,20 @@ param_main(int argc, char *argv[])
 
 			} else {
 				PX4_ERR("not enough arguments.\nTry 'param set %s 3 [fail]'", (argc > 2) ? argv[2] : "PARAM_NAME");
+				return 1;
+			}
+		}
+
+		if (!strcmp(argv[1], "bitset") || !strcmp(argv[1], "bitclear")) {
+			bool set_bits = !strcmp(argv[1], "bitset");
+
+			if (argc >= 4) {
+				bool fail = (argc >= 5) && !strcmp(argv[4], "fail");
+
+				return do_bitop(argv[2], argv[3], set_bits, fail);
+
+			} else {
+				PX4_ERR("not enough arguments.\nTry 'param %s %s 3 [fail]'", argv[1], (argc > 2) ? argv[2] : "PARAM_NAME");
 				return 1;
 			}
 		}
@@ -412,6 +448,11 @@ param_main(int argc, char *argv[])
 				return 1;
 			}
 		}
+
+		if (!strcmp(argv[1], "lock")) {
+			param_lock_readonly();
+			return 0;
+		}
 	}
 
 	print_usage();
@@ -506,6 +547,105 @@ do_import(const char *param_file_name)
 	return 0;
 }
 
+/**
+ * Load parameters from the default storage, initializing it if blank.
+ *
+ * A blank storage (nothing stored yet - e.g. first boot, or after switching
+ * firmware) is not an error: the parameters are seeded from the backup file
+ * if one is given and readable, otherwise the firmware defaults are kept,
+ * and the result is persisted so the storage is valid on the next boot.
+ *
+ * @return 0 if parameters were loaded or the storage was initialized,
+ *         1 if the storage is corrupt, a backup exists but could not be
+ *         imported, or the result could not be persisted
+ */
+static int
+do_load_or_init(const char *backup_file_name)
+{
+	/* resolve the storage like 'param import' does: the selected default
+	 * file, or the flash backend when none is set */
+	const char *param_file_name = param_get_default_file();
+	int result;
+
+	if (param_file_name) {
+		int storage_fd = open(param_file_name, O_RDONLY);
+
+		if (storage_fd >= 0) {
+			result = param_import(storage_fd);
+			close(storage_fd);
+
+		} else if (errno == ENOENT) {
+			/* no file yet */
+			result = 1;
+
+		} else {
+			PX4_ERR("open '%s' failed (%i)", param_file_name, errno);
+			result = -1;
+		}
+
+	} else {
+		result = param_import(-1);
+	}
+
+	if (result == 0) {
+		PX4_INFO("parameters loaded from storage");
+		return 0;
+	}
+
+	if (result < 0) {
+		PX4_ERR("parameter storage is corrupt (%i)", result);
+		return 1;
+	}
+
+	/* result > 0: storage is blank, nothing has been stored yet */
+	PX4_INFO("parameter storage empty, initializing");
+
+	int fd = -1;
+
+	if (backup_file_name) {
+		fd = open(backup_file_name, O_RDONLY);
+
+		if (fd < 0 && errno != ENOENT) {
+			/* a backup exists but cannot be read: report failure so the boot
+			 * recovery alerts the operator instead of silently persisting
+			 * defaults over it */
+			PX4_ERR("open backup '%s' failed (%i)", backup_file_name, errno);
+			return 1;
+		}
+	}
+
+	if (fd >= 0) {
+		PX4_INFO("seeding parameters from backup '%s'", backup_file_name);
+
+		int backup_result = param_import(fd);
+		close(fd);
+
+		if (backup_result < 0) {
+			/* a backup exists but does not import cleanly: report failure so
+			 * the boot recovery alerts the operator. Do not reset to defaults
+			 * - that would also discard parameters loaded before this call
+			 * (e.g. factory calibration from a caldata partition). */
+			PX4_ERR("backup import failed (%i)", backup_result);
+			return 1;
+		}
+
+		if (backup_result > 0) {
+			PX4_INFO("backup is blank, using firmware defaults");
+		}
+
+	} else {
+		PX4_INFO("no backup file, using firmware defaults");
+	}
+
+	if (do_save_default() != 0) {
+		PX4_ERR("failed to persist initial parameters");
+		return 1;
+	}
+
+	PX4_INFO("parameter storage initialized");
+	return 0;
+}
+
 static int
 do_save_default()
 {
@@ -515,10 +655,10 @@ do_save_default()
 static int
 do_show(const char *search_string, bool only_changed)
 {
-	PARAM_PRINT("Symbols: x = used, + = saved, * = unsaved\n");
+	PX4_INFO_RAW("Symbols: x = used, + = saved, * = unsaved, l = locked\n");
 	// also show unused params if we show non-default values only
 	param_foreach(do_show_print, (char *)search_string, only_changed, !only_changed);
-	PARAM_PRINT("\n %u/%u parameters used.\n", param_count_used(), param_count());
+	PX4_INFO_RAW("\n %u/%u parameters used.\n", param_count_used(), param_count());
 
 	return 0;
 }
@@ -530,7 +670,7 @@ do_show_for_airframe()
 	int32_t sys_autostart = 0;
 	param_get(param_find("SYS_AUTOSTART"), &sys_autostart);
 	if (sys_autostart != 0) {
-		PARAM_PRINT("# Make sure to add all params from the current airframe (ID=%" PRId32 ") as well\n", sys_autostart);
+		PX4_INFO_RAW("# Make sure to add all params from the current airframe (ID=%" PRId32 ") as well\n", sys_autostart);
 	}
 	return 0;
 }
@@ -538,9 +678,26 @@ do_show_for_airframe()
 static int
 do_show_all()
 {
-	PARAM_PRINT("Symbols: x = used, + = saved, * = unsaved\n");
+	PX4_INFO_RAW("Symbols: x = used, + = saved, * = unsaved, l = locked\n");
 	param_foreach(do_show_print, nullptr, false, false);
-	PARAM_PRINT("\n %u parameters total, %u used.\n", param_count(), param_count_used());
+	PX4_INFO_RAW("\n %u parameters total, %u used.\n", param_count(), param_count_used());
+
+	return 0;
+}
+
+static void
+do_show_print_locked(void *arg, param_t param)
+{
+	if (param_is_readonly(param)) {
+		do_show_print(arg, param);
+	}
+}
+
+static int
+do_show_locked()
+{
+	PX4_INFO_RAW("Symbols: x = used, + = saved, * = unsaved, l = locked\n");
+	param_foreach(do_show_print_locked, nullptr, false, false);
 
 	return 0;
 }
@@ -560,14 +717,14 @@ do_show_quiet(const char *param_name)
 	switch (param_type(param)) {
 	case PARAM_TYPE_INT32:
 		if (!param_get(param, &ii)) {
-			PARAM_PRINT("%ld", (long)ii);
+			PX4_INFO_RAW("%ld\n", (long)ii);
 		}
 
 		break;
 
 	case PARAM_TYPE_FLOAT:
 		if (!param_get(param, &ff)) {
-			PARAM_PRINT("%4.4f", (double)ff);
+			PX4_INFO_RAW("%4.4f\n", (double)ff);
 		}
 
 		break;
@@ -589,7 +746,7 @@ do_find(const char *name)
 		return 1;
 	}
 
-	PARAM_PRINT("Found param %s at index %i\n", name, (int)ret);
+	PX4_INFO_RAW("Found param %s at index %i\n", name, (int)ret);
 	return 0;
 }
 
@@ -614,27 +771,28 @@ do_show_index(const char *index, bool used_index)
 		return 1;
 	}
 
-	PARAM_PRINT("index %d: %c %c %s [%d,%d] : ", i, (param_used(param) ? 'x' : ' '),
+	PX4_INFO_RAW("index %d: %c %c %c %s [%d,%d] : ", i, (param_used(param) ? 'x' : ' '),
 		    param_value_unsaved(param) ? '*' : (param_value_is_default(param) ? ' ' : '+'),
+		    param_is_readonly(param) ? 'l' : ' ',
 		    param_name(param), param_get_used_index(param), param_get_index(param));
 
 	switch (param_type(param)) {
 	case PARAM_TYPE_INT32:
 		if (!param_get(param, &ii)) {
-			PARAM_PRINT("%ld\n", (long)ii);
+			PX4_INFO_RAW("%ld\n", (long)ii);
 		}
 
 		break;
 
 	case PARAM_TYPE_FLOAT:
 		if (!param_get(param, &ff)) {
-			PARAM_PRINT("%4.4f\n", (double)ff);
+			PX4_INFO_RAW("%4.4f\n", (double)ff);
 		}
 
 		break;
 
 	default:
-		PARAM_PRINT("<unknown type %d>\n", 0 + param_type(param));
+		PX4_INFO_RAW("<unknown type %d>\n", 0 + param_type(param));
 	}
 
 	return 0;
@@ -684,8 +842,9 @@ do_show_print(void *arg, param_t param)
 		}
 	}
 
-	PARAM_PRINT("%c %c %s [%d,%d] : ", (param_used(param) ? 'x' : ' '),
+	PX4_INFO_RAW("%c %c %c %s [%d,%d] : ", (param_used(param) ? 'x' : ' '),
 		    param_value_unsaved(param) ? '*' : (param_value_is_default(param) ? ' ' : '+'),
+		    param_is_readonly(param) ? 'l' : ' ',
 		    param_name(param), param_get_used_index(param), param_get_index(param));
 
 	/*
@@ -695,7 +854,7 @@ do_show_print(void *arg, param_t param)
 	switch (param_type(param)) {
 	case PARAM_TYPE_INT32:
 		if (!param_get(param, &i)) {
-			PARAM_PRINT("%ld\n", (long)i);
+			PX4_INFO_RAW("%ld\n", (long)i);
 			return;
 		}
 
@@ -703,18 +862,18 @@ do_show_print(void *arg, param_t param)
 
 	case PARAM_TYPE_FLOAT:
 		if (!param_get(param, &f)) {
-			PARAM_PRINT("%4.4f\n", (double)f);
+			PX4_INFO_RAW("%4.4f\n", (double)f);
 			return;
 		}
 
 		break;
 
 	default:
-		PARAM_PRINT("<unknown type %d>\n", 0 + param_type(param));
+		PX4_INFO_RAW("<unknown type %d>\n", 0 + param_type(param));
 		return;
 	}
 
-	PARAM_PRINT("<error fetching parameter %lu>\n", (unsigned long)param);
+	PX4_INFO_RAW("<error fetching parameter %lu>\n", (unsigned long)param);
 }
 
 static void
@@ -732,19 +891,18 @@ do_show_print_for_airframe(void *arg, param_t param)
 	}
 
 	if (!strncmp(p_name, "RC", 2) || !strncmp(p_name, "TC_", 3) || !strncmp(p_name, "CAL_", 4) ||
-	    !strncmp(p_name, "SENS_BOARD_", 11) || !strcmp(p_name, "SENS_DPRES_OFF") ||
-	    !strcmp(p_name, "MAV_TYPE")) {
+		!strcmp(p_name, "SENS_DPRES_OFF") || !strcmp(p_name, "MAV_TYPE")) {
 		return;
 	}
 
 	int32_t i;
 	float f;
-	PARAM_PRINT("param set-default %s ", p_name);
+	PX4_INFO_RAW("param set-default %s ", p_name);
 
 	switch (param_type(param)) {
 	case PARAM_TYPE_INT32:
 		if (!param_get(param, &i)) {
-			PARAM_PRINT("%ld\n", (long)i);
+			PX4_INFO_RAW("%ld\n", (long)i);
 			return;
 		}
 
@@ -752,7 +910,7 @@ do_show_print_for_airframe(void *arg, param_t param)
 
 	case PARAM_TYPE_FLOAT:
 		if (!param_get(param, &f)) {
-			PARAM_PRINT("%4.4f\n", (double)f);
+			PX4_INFO_RAW("%4.4f\n", (double)f);
 			return;
 		}
 
@@ -762,7 +920,7 @@ do_show_print_for_airframe(void *arg, param_t param)
 		return;
 	}
 
-	PARAM_PRINT("<error fetching parameter %lu>\n", (unsigned long)param);
+	PX4_INFO_RAW("<error fetching parameter %lu>\n", (unsigned long)param);
 }
 
 static int
@@ -779,6 +937,11 @@ do_set(const char *name, const char *val, bool fail_on_not_found)
 		return (fail_on_not_found) ? 1 : 0;
 	}
 
+	if (param_is_readonly(param)) {
+		PX4_ERR("Parameter %s is read-only.", name);
+		return 1;
+	}
+
 	/*
 	 * Set parameter if type is known and conversion from string to value turns out fine
 	 */
@@ -792,12 +955,12 @@ do_set(const char *name, const char *val, bool fail_on_not_found)
 			int32_t newval = strtol(val, &end, 10);
 
 			if (i != newval) {
-				PARAM_PRINT("%c %s: ",
+				PX4_INFO_RAW("%c %s: ",
 					    param_value_unsaved(param) ? '*' : (param_value_is_default(param) ? ' ' : '+'),
 					    param_name(param));
-				PARAM_PRINT("curr: %ld", (long)i);
+				PX4_INFO_RAW("curr: %ld", (long)i);
 				param_set(param, &newval);
-				PARAM_PRINT(" -> new: %ld\n", (long)newval);
+				PX4_INFO_RAW(" -> new: %ld\n", (long)newval);
 			}
 		}
 
@@ -814,12 +977,12 @@ do_set(const char *name, const char *val, bool fail_on_not_found)
 
 			if (f != newval) {
 #pragma GCC diagnostic pop
-				PARAM_PRINT("%c %s: ",
+				PX4_INFO_RAW("%c %s: ",
 					    param_value_unsaved(param) ? '*' : (param_value_is_default(param) ? ' ' : '+'),
 					    param_name(param));
-				PARAM_PRINT("curr: %4.4f", (double)f);
+				PX4_INFO_RAW("curr: %4.4f", (double)f);
 				param_set(param, &newval);
-				PARAM_PRINT(" -> new: %4.4f\n", (double)newval);
+				PX4_INFO_RAW(" -> new: %4.4f\n", (double)newval);
 			}
 
 		}
@@ -835,6 +998,51 @@ do_set(const char *name, const char *val, bool fail_on_not_found)
 }
 
 static int
+do_bitop(const char *name, const char *mask_str, bool set_bits, bool fail_on_not_found)
+{
+	param_t param = param_find(name);
+
+	if (param == PARAM_INVALID) {
+		/* param not found - fail silently in scripts as it prevents booting */
+		PX4_ERR("Parameter %s not found.", name);
+		return (fail_on_not_found) ? 1 : 0;
+	}
+
+	if (param_type(param) != PARAM_TYPE_INT32) {
+		PX4_ERR("Parameter %s is not of type int32.", name);
+		return 1;
+	}
+
+	char *end;
+	int32_t mask = strtol(mask_str, &end, 0);
+
+	if (end == mask_str || *end != '\0') {
+		PX4_ERR("Invalid bitmask '%s'.", mask_str);
+		return 1;
+	}
+
+	int32_t val;
+
+	if (param_get(param, &val) != 0) {
+		PX4_ERR("Failed to get parameter %s.", name);
+		return 1;
+	}
+
+	int32_t newval = set_bits ? (val | mask) : (val & ~mask);
+
+	if (val != newval) {
+		PX4_INFO_RAW("%c %s: ",
+			     param_value_unsaved(param) ? '*' : (param_value_is_default(param) ? ' ' : '+'),
+			     param_name(param));
+		PX4_INFO_RAW("curr: %ld", (long)val);
+		param_set(param, &newval);
+		PX4_INFO_RAW(" -> new: %ld\n", (long)newval);
+	}
+
+	return 0;
+}
+
+static int
 do_set_custom_default(const char *name, const char *val, bool silent_fail)
 {
 	param_t param = param_find(name);
@@ -843,6 +1051,14 @@ do_set_custom_default(const char *name, const char *val, bool silent_fail)
 	if (param == PARAM_INVALID && !silent_fail) {
 		/* param not found - fail silenty in scripts as it prevents booting */
 		PX4_ERR("Parameter %s not found.", name);
+		return PX4_ERROR;
+	}
+
+	if (param_is_readonly(param)) {
+		if (!silent_fail) {
+			PX4_ERR("Parameter %s is read-only.", name);
+		}
+
 		return PX4_ERROR;
 	}
 

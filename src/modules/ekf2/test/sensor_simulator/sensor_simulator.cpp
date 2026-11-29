@@ -5,7 +5,9 @@ SensorSimulator::SensorSimulator(std::shared_ptr<Ekf> ekf):
 	_airspeed(ekf),
 	_baro(ekf),
 	_flow(ekf),
+	_flow1(ekf, 1),
 	_gps(ekf),
+	_gnss_yaw(ekf),
 	_imu(ekf),
 	_mag(ekf),
 	_rng(ekf),
@@ -15,6 +17,12 @@ SensorSimulator::SensorSimulator(std::shared_ptr<Ekf> ekf):
 	setSensorRateToDefault();
 	setSensorDataToDefault();
 	startBasicSensor();
+
+	for (int i = 0; i < 3; i++) {
+		_trajectory[i].setMaxJerk(22.f);
+		_trajectory[i].setMaxAccel(8.f);
+		_trajectory[i].setMaxVel(6.f);
+	}
 }
 
 void SensorSimulator::loadSensorDataFromFile(std::string file_name)
@@ -97,6 +105,14 @@ void SensorSimulator::loadSensorDataFromFile(std::string file_name)
 			}
 
 			sensor_sample.sensor_data[i] = std::stod(value_string);
+
+			if (sensor_sample.sensor_type == sensor_info::measurement_t::GPS) {
+				if (i == 1 || i == 2) {
+					// GPS lat/lon was previously stored as a scaled integer
+					sensor_sample.sensor_data[i] = sensor_sample.sensor_data[i] * 1e-7;
+				}
+			}
+
 			i++;
 		}
 
@@ -113,7 +129,9 @@ void SensorSimulator::setSensorRateToDefault()
 	_mag.setRateHz(80);
 	_baro.setRateHz(80);
 	_gps.setRateHz(5);
+	_gnss_yaw.setRateHz(5);
 	_flow.setRateHz(50);
+	_flow1.setRateHz(50);
 	_rng.setRateHz(30);
 	_vio.setRateHz(30);
 	_airspeed.setRateHz(100);
@@ -124,9 +142,10 @@ void SensorSimulator::setSensorDataToDefault()
 	_airspeed.setData(0.0f, 0.0f);
 	_baro.setData(122.2f);
 	_flow.setData(_flow.dataAtRest());
+	_flow1.setData(_flow1.dataAtRest());
 	_gps.setData(_gps.getDefaultGpsData());
 	_imu.setData(Vector3f{0.0f, 0.0f, -CONSTANTS_ONE_G}, Vector3f{0.0f, 0.0f, 0.0f});
-	_mag.setData(Vector3f{0.2f, 0.0f, 0.4f});
+	_mag.setData(Vector3f{0.218f, 0.f, 0.43f});
 	_rng.setData(0.2f, 100);
 	_vio.setData(_vio.dataAtRest());
 }
@@ -153,7 +172,7 @@ void SensorSimulator::runMicroseconds(uint32_t duration)
 		updateSensors();
 
 		if (update_imu) {
-			if (_imu.moving()) {
+			if (_motion_clears_at_rest && _imu.moving()) {
 				_ekf->set_vehicle_at_rest(false);
 			}
 
@@ -169,7 +188,9 @@ void SensorSimulator::updateSensors()
 	_mag.update(_time);
 	_baro.update(_time);
 	_gps.update(_time);
+	_gnss_yaw.update(_time);
 	_flow.update(_time);
+	_flow1.update(_time);
 	_rng.update(_time);
 	_vio.update(_time);
 	_airspeed.update(_time);
@@ -197,7 +218,7 @@ void SensorSimulator::runReplayMicroseconds(uint32_t duration)
 		updateSensors();
 
 		if (update_imu) {
-			if (_imu.moving()) {
+			if (_motion_clears_at_rest && _imu.moving()) {
 				_ekf->set_vehicle_at_rest(false);
 			}
 
@@ -251,9 +272,9 @@ void SensorSimulator::setSingleReplaySample(const sensor_info &sample)
 		_baro.setData((float) sample.sensor_data[0]);
 
 	} else if (sample.sensor_type == sensor_info::measurement_t::GPS) {
-		_gps.setAltitude((int32_t) sample.sensor_data[0]);
-		_gps.setLatitude((int32_t) sample.sensor_data[1]);
-		_gps.setLongitude((int32_t) sample.sensor_data[2]);
+		_gps.setAltitude(sample.sensor_data[0]);
+		_gps.setLatitude(sample.sensor_data[1]);
+		_gps.setLongitude(sample.sensor_data[2]);
 		_gps.setVelocity(Vector3f((float) sample.sensor_data[3],
 					  (float) sample.sensor_data[4],
 					  (float) sample.sensor_data[5]));
@@ -324,7 +345,7 @@ void SensorSimulator::runTrajectoryMicroseconds(uint32_t duration)
 		updateSensors();
 
 		if (update_imu) {
-			if (_imu.moving()) {
+			if (_motion_clears_at_rest && _imu.moving()) {
 				_ekf->set_vehicle_at_rest(false);
 			}
 
@@ -341,6 +362,11 @@ void SensorSimulator::setSensorDataFromTrajectory()
 	const Vector3f vel_world{_trajectory[0].getCurrentVelocity(),
 				 _trajectory[1].getCurrentVelocity(),
 				 _trajectory[2].getCurrentVelocity()};
+	const Vector3f pos_world{_trajectory[0].getCurrentPosition(),
+				 _trajectory[1].getCurrentPosition(),
+				 _trajectory[2].getCurrentPosition()};
+	const Vector3f delta_pos_world = pos_world - _trajectory_position_prev;
+	_trajectory_position_prev = pos_world;
 
 	// IMU
 	const Vector3f earth_gravity = {0.0f, 0.0f, -CONSTANTS_ONE_G};
@@ -352,7 +378,7 @@ void SensorSimulator::setSensorDataFromTrajectory()
 
 	// Magnetometer
 	if (_mag.isRunning()) {
-		const Vector3f world_mag_field = Vector3f{0.2f, 0.0f, 0.4f};
+		const Vector3f world_mag_field = Vector3f{0.218f, 0.f, 0.43f};
 		const Vector3f mag_field_body = R_world_to_body * world_mag_field;
 		_mag.setData(mag_field_body);
 	}
@@ -370,39 +396,40 @@ void SensorSimulator::setSensorDataFromTrajectory()
 	}
 
 	// Optical flow
-	if (_flow.isRunning()) {
-		flowSample flow_sample = _flow.dataAtRest();
-		const Vector3f vel_body = R_world_to_body * vel_world;
-		flow_sample.flow_rate =
-			Vector2f(vel_body(1) / distance_to_ground,
-				 -vel_body(0) / distance_to_ground);
-		_flow.setData(flow_sample);
+	for (Flow *flow : {&_flow, &_flow1}) {
+		if (flow->isRunning()) {
+			flowSample flow_sample = flow->dataAtRest();
+			const Vector3f vel_body = R_world_to_body * vel_world;
+			flow_sample.flow_rate =
+				Vector2f(vel_body(1) / distance_to_ground,
+					 -vel_body(0) / distance_to_ground);
+			flow->setData(flow_sample);
+		}
 	}
 
 	if (_gps.isRunning()) {
-		/* _gps.setAltitude(); */
-		/* _gps.setLatitude(); */
-		/* _gps.setLongitude(); */
+		LatLonAlt gps_position(_gps.getData().lat, _gps.getData().lon, _gps.getData().alt);
+		gps_position += delta_pos_world;
+		_gps.setLatitude(gps_position.latitude_deg());
+		_gps.setLongitude(gps_position.longitude_deg());
+		_gps.setAltitude(gps_position.altitude());
 		_gps.setVelocity(vel_world);
 	}
 }
 
 void SensorSimulator::setGpsLatitude(const double latitude)
 {
-	int32_t lat = static_cast<int32_t>(latitude * 1e7);
-	_gps.setLatitude(lat);
+	_gps.setLatitude(latitude);
 }
 
 void SensorSimulator::setGpsLongitude(const double longitude)
 {
-	int32_t lon = static_cast<int32_t>(longitude * 1e7);
-	_gps.setLongitude(lon);
+	_gps.setLongitude(longitude);
 }
 
 void SensorSimulator::setGpsAltitude(const float altitude)
 {
-	int32_t alt = static_cast<int32_t>(altitude * 1e3f);
-	_gps.setAltitude(alt);
+	_gps.setAltitude(altitude);
 }
 
 void SensorSimulator::setImuBias(Vector3f accel_bias, Vector3f gyro_bias)
@@ -416,7 +443,10 @@ void SensorSimulator::simulateOrientation(Quatf orientation)
 	_R_body_to_world = Dcmf(orientation);
 
 	const Vector3f world_sensed_gravity = {0.0f, 0.0f, -CONSTANTS_ONE_G};
-	const Vector3f world_mag_field = Vector3f{0.2f, 0.0f, 0.4f};
+
+	// The world mag field Y component is 0 as most unit tests assume no magnetic dectination
+	const Vector3f world_mag_field = Vector3f{0.218f, 0.f, 0.43f};
+
 	const Vector3f sensed_gravity_body = _R_body_to_world.transpose() * world_sensed_gravity;
 	const Vector3f body_mag_field = _R_body_to_world.transpose() * world_mag_field;
 

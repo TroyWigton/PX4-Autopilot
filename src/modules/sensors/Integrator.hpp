@@ -55,7 +55,7 @@ public:
 	~Integrator() = default;
 
 	static constexpr float DT_MIN{1e-6f}; // 1 microsecond
-	static constexpr float DT_MAX{static_cast<float>(UINT16_MAX) * 1e-6f};
+	static constexpr float DT_MAX{static_cast<float>(UINT32_MAX) * 1e-6f};
 
 	/**
 	 * Put an item into the integral.
@@ -78,7 +78,7 @@ public:
 	/**
 	 * Set reset interval during runtime. This won't reset the integrator.
 	 *
-	 * @param reset_interval	New reset time interval for the integrator in microseconds.
+	 * @param reset_interval_us	New reset time interval for the integrator in microseconds.
 	 */
 	void set_reset_interval(uint32_t reset_interval_us) { _reset_interval_min = reset_interval_us * 1e-6f; }
 
@@ -111,7 +111,7 @@ public:
 	 * @param integral_dt	Get the dt in us of the current integration.
 	 * @return		true if integral valid
 	 */
-	bool reset(matrix::Vector3f &integral, uint16_t &integral_dt)
+	bool reset(matrix::Vector3f &integral, uint32_t &integral_dt)
 	{
 		if (integral_ready()) {
 			integral = _alpha;
@@ -132,7 +132,7 @@ protected:
 		// Use trapezoidal integration to calculate the delta integral
 		_integrated_samples++;
 		_integral_dt += dt;
-		const matrix::Vector3f delta_alpha{(val + _last_val) *dt * 0.5f};
+		matrix::Vector3f delta_alpha{(val + _last_val) *dt * 0.5f};
 		_last_val = val;
 
 		return delta_alpha;
@@ -173,9 +173,9 @@ public:
 			// Strapdown Inertial Navigation Integration Algorithm Design Part 1: Attitude Algorithms
 			// Sourced: https://arc.aiaa.org/doi/pdf/10.2514/2.4228
 			// Simulated: https://github.com/priseborough/InertialNav/blob/master/models/imu_error_modelling.m
-			_beta += ((_last_alpha + _last_delta_alpha * (1.f / 6.f)) % delta_alpha) * 0.5f;
+			// _alpha is still the angle accumulated through the previous sample
+			_beta += ((_alpha + _last_delta_alpha * (1.f / 6.f)) % delta_alpha) * 0.5f;
 			_last_delta_alpha = delta_alpha;
-			_last_alpha = _alpha;
 
 			// accumulate delta integrals
 			_alpha += delta_alpha;
@@ -183,6 +183,7 @@ public:
 		} else {
 			reset();
 			_last_val = val;
+			_last_delta_alpha.zero();
 		}
 	}
 
@@ -190,7 +191,6 @@ public:
 	{
 		Integrator::reset();
 		_beta.zero();
-		_last_alpha.zero();
 	}
 
 	const matrix::Vector3f &accumulated_coning_corrections() const { return _beta; }
@@ -200,13 +200,12 @@ public:
 	 * @param integral_dt	Get the dt in us of the current integration.
 	 * @return		true if integral valid
 	 */
-	bool reset(matrix::Vector3f &integral, uint16_t &integral_dt)
+	bool reset(matrix::Vector3f &integral, uint32_t &integral_dt)
 	{
 		if (Integrator::reset(integral, integral_dt)) {
 			// apply coning corrections
 			integral += _beta;
 			_beta.zero();
-			_last_alpha.zero();
 			return true;
 		}
 
@@ -215,9 +214,7 @@ public:
 
 private:
 	matrix::Vector3f _beta{0.f, 0.f, 0.f};             /**< accumulated coning corrections */
-	matrix::Vector3f _last_delta_alpha{0.f, 0.f, 0.f}; /**< integral from previous previous sampling interval */
-	matrix::Vector3f _last_alpha{0.f, 0.f, 0.f};       /**< previous value of _alpha */
-
+	matrix::Vector3f _last_delta_alpha{0.f, 0.f, 0.f}; /**< integral from the previous sampling interval */
 };
 
 }; // namespace sensors

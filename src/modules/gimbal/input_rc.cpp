@@ -51,7 +51,7 @@ InputRC::InputRC(Parameters &parameters) :
 
 InputRC::~InputRC()
 {
-	if (_manual_control_setpoint_sub >= 0) {
+	if (orb_sub_valid(_manual_control_setpoint_sub)) {
 		orb_unsubscribe(_manual_control_setpoint_sub);
 	}
 }
@@ -60,7 +60,7 @@ int InputRC::initialize()
 {
 	_manual_control_setpoint_sub = orb_subscribe(ORB_ID(manual_control_setpoint));
 
-	if (_manual_control_setpoint_sub < 0) {
+	if (!orb_sub_valid(_manual_control_setpoint_sub)) {
 		return -errno;
 	}
 
@@ -99,6 +99,7 @@ InputRC::UpdateResult InputRC::_read_control_data_from_subscription(ControlData 
 	manual_control_setpoint_s manual_control_setpoint{};
 	orb_copy(ORB_ID(manual_control_setpoint), _manual_control_setpoint_sub, &manual_control_setpoint);
 	control_data.type = ControlData::Type::Angle;
+	control_data.timestamp_last_update = manual_control_setpoint.timestamp;
 
 	float new_aux_values[3];
 
@@ -120,22 +121,34 @@ InputRC::UpdateResult InputRC::_read_control_data_from_subscription(ControlData 
 		return false;
 	}();
 
-	if (already_active || major_movement) {
+	if (major_movement) {
 		control_data.sysid_primary_control = _parameters.mav_sysid;
 		control_data.compid_primary_control = _parameters.mav_compid;
+	}
+
+	if (already_active || major_movement) {
+
+		// Roll and pitch are relative to the horizon, for yaw it depends on whether
+		// the user wants it locked or following the vehicle. This applies to angles
+		// as well as to rates. For rates it needs to be set too, otherwise the
+		// outputs keep using the frame of whatever setpoint came before (e.g. the
+		// yaw lock of a ROI).
+		control_data.type_data.angle.frames[0] = ControlData::TypeData::TypeAngle::Frame::AngleAbsoluteFrame;
+		control_data.type_data.angle.frames[1] = ControlData::TypeData::TypeAngle::Frame::AngleAbsoluteFrame;
+		control_data.type_data.angle.frames[2] = (_parameters.mnt_do_stab == MntDoStabilize::ALL_AXES
+				|| _parameters.mnt_do_stab == MntDoStabilize::YAW_LOCK) ?
+				ControlData::TypeData::TypeAngle::Frame::AngleAbsoluteFrame : ControlData::TypeData::TypeAngle::Frame::AngleBodyFrame;
 
 		if (_parameters.mnt_rc_in_mode == 0) {
 			// We scale manual input from roll -180..180, pitch -90..90, yaw, -180..180 degrees.
-			matrix::Eulerf euler(new_aux_values[0] * math::radians(180.f),
+			// We use 179.99 instead of 180 so to avoid that the conversion between quaternions and Euler representation
+			// (when new_aux_value = 1) gives the equivalent angle (e.g., -180 instead of 180).
+			matrix::Eulerf euler(new_aux_values[0] * math::radians(179.99f),
 					     new_aux_values[1] * math::radians(90.f),
-					     new_aux_values[2] * math::radians(180.f));
+					     new_aux_values[2] * math::radians(179.99f));
 
 			matrix::Quatf q(euler);
 			q.copyTo(control_data.type_data.angle.q);
-
-			control_data.type_data.angle.frames[0] = ControlData::TypeData::TypeAngle::Frame::AngleAbsoluteFrame;
-			control_data.type_data.angle.frames[1] = ControlData::TypeData::TypeAngle::Frame::AngleAbsoluteFrame;
-			control_data.type_data.angle.frames[2] = ControlData::TypeData::TypeAngle::Frame::AngleBodyFrame;
 
 			control_data.type_data.angle.angular_velocity[0] = NAN;
 			control_data.type_data.angle.angular_velocity[1] = NAN;
@@ -150,10 +163,6 @@ InputRC::UpdateResult InputRC::_read_control_data_from_subscription(ControlData 
 			control_data.type_data.angle.angular_velocity[0] = 0.f;
 			control_data.type_data.angle.angular_velocity[1] = math::radians(_parameters.mnt_rate_pitch) * new_aux_values[1];
 			control_data.type_data.angle.angular_velocity[2] = math::radians(_parameters.mnt_rate_yaw) * new_aux_values[2];
-
-			control_data.type_data.angle.frames[0] = ControlData::TypeData::TypeAngle::Frame::AngularRate;
-			control_data.type_data.angle.frames[1] = ControlData::TypeData::TypeAngle::Frame::AngularRate;
-			control_data.type_data.angle.frames[2] = ControlData::TypeData::TypeAngle::Frame::AngularRate;
 		}
 
 		for (int i = 0; i < 3; ++i) {

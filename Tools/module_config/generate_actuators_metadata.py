@@ -31,6 +31,8 @@ parser.add_argument('-v', '--verbose', dest='verbose', action='store_true',
                     help='Verbose Output')
 parser.add_argument('--timer-config', type=str, action='store',
                     help='board-specific timer_config.cpp file')
+parser.add_argument('--board-config', type=str, action='store',
+                    help='board Kconfig boardconfig file, evaluates the timer_config.cpp preprocessor conditionals')
 parser.add_argument('--board', type=str, action='store',
                     help='board name, e.g. ')
 parser.add_argument('--board-with-io', dest='board_with_io', action='store_true',
@@ -186,7 +188,7 @@ def get_actuator_output(yaml_config, output_functions, timer_config_file, verbos
                     timer_config_file = os.path.join(root_dir, group['timer_config_file'])
                 if timer_config_file is None:
                     raise Exception('trying to generate pwm outputs, but --timer-config not set')
-                timer_groups = get_timer_groups(timer_config_file, verbose)
+                timer_groups = get_timer_groups(timer_config_file, verbose, args.board_config)
                 timer_output_groups, timer_params = get_output_groups(timer_groups,
                     param_prefix, channel_labels,
                     standard_params, extra_function_groups, pwm_timer_param,
@@ -234,13 +236,14 @@ def get_actuator_output(yaml_config, output_functions, timer_config_file, verbos
         param_prefix = process_param_prefix(group['param_prefix'])
         standard_params = group.get('standard_params', {})
         standard_params_array = [
-            ( 'function', 'Function', 'FUNC', False ),
-            ( 'disarmed', 'Disarmed', 'DIS', False ),
-            ( 'min', 'Minimum', 'MIN', False ),
-            ( 'max', 'Maximum', 'MAX', False ),
-            ( 'failsafe', 'Failsafe', 'FAIL', True ),
+            ( 'function', 'Function', 'FUNC', False, True ),
+            ( 'disarmed', 'Disarmed', 'DIS', False, True ),
+            ( 'min', 'Minimum', 'MIN', False, True ),
+            ( 'center', 'Center\n(for Servos)', 'CENT', False, False ),
+            ( 'max', 'Maximum', 'MAX', False, True ),
+            ( 'failsafe', 'Failsafe', 'FAIL', True, True ),
             ]
-        for key, label, param_suffix, advanced in standard_params_array:
+        for key, label, param_suffix, advanced, has_function in standard_params_array:
             show_if = None
             if key in standard_params and 'show_if' in standard_params[key]:
                 show_if = standard_params[key]['show_if']
@@ -249,12 +252,11 @@ def get_actuator_output(yaml_config, output_functions, timer_config_file, verbos
                 param = {
                         'label': label,
                         'name': param_prefix+'_'+param_suffix+'${i}',
-                        'function': key,
                     }
+                if has_function: param['function'] = key
                 if advanced: param['advanced'] = True
                 if show_if: param['show-if'] = show_if
                 per_channel_params.append(param)
-
 
         param = {
                 'label': 'Rev Range\n(for Servos)',

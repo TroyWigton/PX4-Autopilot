@@ -42,15 +42,17 @@
 
 using namespace time_literals;
 
+ModuleBase::Descriptor ToneAlarm::desc{task_spawn, custom_command, print_usage};
+
 ToneAlarm::ToneAlarm() :
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::hp_default)
 {
-	// ensure ORB_ID(tune_control) is advertised with correct queue depth
-	orb_advertise_queue(ORB_ID(tune_control), nullptr, tune_control_s::ORB_QUEUE_LENGTH);
 }
 
 ToneAlarm::~ToneAlarm()
 {
+	// the end of the note would otherwise be called on the deleted driver
+	hrt_cancel(&_hrt_call);
 	ToneAlarmInterface::stop_note();
 }
 
@@ -71,6 +73,14 @@ bool ToneAlarm::Init()
 	return true;
 }
 
+void ToneAlarm::request_stop()
+{
+	ModuleBase::request_stop();
+
+	// Run() is not scheduled while no tune is played
+	ScheduleNow();
+}
+
 void ToneAlarm::InterruptStopNote(void *arg)
 {
 	ToneAlarmInterface::stop_note();
@@ -89,7 +99,7 @@ void ToneAlarm::Run()
 
 	if (should_exit()) {
 		_tune_control_sub.unregisterCallback();
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -249,8 +259,8 @@ int ToneAlarm::task_spawn(int argc, char *argv[])
 		return PX4_ERROR;
 	}
 
-	_object.store(instance);
-	_task_id = task_id_is_work_queue;
+	desc.object.store(instance);
+	desc.task_id = task_id_is_work_queue;
 
 	return PX4_OK;
 }
@@ -277,5 +287,5 @@ This module is responsible for the tone alarm.
 
 extern "C" __EXPORT int tone_alarm_main(int argc, char *argv[])
 {
-	return ToneAlarm::main(argc, argv);
+	return ModuleBase::main(ToneAlarm::desc, argc, argv);
 }

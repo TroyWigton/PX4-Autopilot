@@ -644,7 +644,7 @@ uavcan::int16_t CanIface::configureFilters(const uavcan::CanFilterConfig *filter
 
 bool CanIface::waitCCCRBitStateChange(uint32_t mask, bool target_state)
 {
-#if UAVCAN_STM32_NUTTX
+#if UAVCAN_STM32H7_NUTTX
 	const unsigned Timeout = 1000;
 #else
 	const unsigned Timeout = 2000000;
@@ -657,7 +657,7 @@ bool CanIface::waitCCCRBitStateChange(uint32_t mask, bool target_state)
 			return true;
 		}
 
-#if UAVCAN_STM32_NUTTX
+#if UAVCAN_STM32H7_NUTTX
 		::usleep(1000);
 #endif
 	}
@@ -852,6 +852,23 @@ int CanIface::init(const uavcan::uint32_t bitrate, const OperatingMode mode)
 	can_->CCCR &= ~FDCAN_CCCR_INIT;
 
 	return 0;
+}
+
+void CanIface::setOffline()
+{
+	// Request Init mode: stops TX/RX and, crucially, ACK generation, so this node
+	// electrically leaves the bus (failure injection). Only the INIT bit is touched;
+	// bit timings and message-RAM configuration are left intact for setOnline().
+	CriticalSectionLocker lock;
+	can_->CCCR |= FDCAN_CCCR_INIT;
+}
+
+void CanIface::setOnline()
+{
+	// Clear Init mode; the controller re-synchronises and rejoins the bus using the
+	// timings configured by init().
+	CriticalSectionLocker lock;
+	can_->CCCR &= ~FDCAN_CCCR_INIT;
 }
 
 void CanIface::handleTxInterrupt(const uavcan::uint64_t utc_usec)

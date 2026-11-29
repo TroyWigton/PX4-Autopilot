@@ -32,7 +32,7 @@
  ****************************************************************************/
 
 /**
- * @file top.c
+ * @file top.cpp
  * Tool similar to UNIX top command
  * @see http://en.wikipedia.org/wiki/Top_unix
  *
@@ -94,6 +94,12 @@ extern "C" __EXPORT int top_main(int argc, char *argv[])
 			fds.fd = 0; /* stdin */
 			fds.events = POLLIN;
 			ret = poll(&fds, 1, 0);
+
+			if ((ret < 0) || (fds.revents & POLLNVAL)) {
+				// no input to stop on, as from a shell without a terminal
+				cpuload_monitor_stop();
+				return 0;
+			}
 
 			if (ret > 0) {
 

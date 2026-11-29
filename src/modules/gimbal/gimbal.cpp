@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *   Copyright (c) 2013-2023 PX4 Development Team. All rights reserved.
+ *   Copyright (c) 2013-2024 PX4 Development Team. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -38,6 +38,7 @@
  * - MAVLink gimbal protocol v1
  * - MAVLink gimbal protocol v2
  * - Test CLI commands
+ * - Fixed (no user input)
  * Supported outputs:
  * - PWM
  * - MAVLink gimbal protocol v1
@@ -51,11 +52,13 @@
 #include <px4_platform_common/tasks.h>
 
 #include "gimbal_params.h"
+#include "input_fixed.h"
 #include "input_mavlink.h"
 #include "input_rc.h"
 #include "input_test.h"
 #include "output_rc.h"
 #include "output_mavlink.h"
+#include "output_gimbal_manager.h"
 
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
@@ -71,12 +74,14 @@ static px4::atomic<bool> thread_should_exit {false};
 static px4::atomic<bool> thread_running {false};
 
 static constexpr int input_objs_len_max = 3;
+static constexpr int output_objs_len_max = 2;
 
 struct ThreadData {
 	InputBase *input_objs[input_objs_len_max] = {nullptr, nullptr, nullptr};
 	int input_objs_len = 0;
 	int last_input_active = -1;
-	OutputBase *output_obj = nullptr;
+	OutputBase *output_objs[output_objs_len_max] = {nullptr, nullptr};
+	int output_objs_len = 0;
 	InputTest *test_input = nullptr;
 	ControlData control_data {};
 };
@@ -86,9 +91,31 @@ static ThreadData *g_thread_data = nullptr;
 static void usage();
 static void update_params(ParameterHandles &param_handles, Parameters &params);
 static bool initialize_params(ParameterHandles &param_handles, Parameters &params);
+static OutputBase *create_output(int32_t mode, const Parameters &params);
 
 static int gimbal_thread_main(int argc, char *argv[]);
 extern "C" __EXPORT int gimbal_main(int argc, char *argv[]);
+
+static OutputBase *create_output(int32_t mode, const Parameters &params)
+{
+	switch (mode) {
+	case MNT_MODE_OUT_AUX:
+		return new OutputRC(params);
+
+	case MNT_MODE_OUT_MAVLINK_V1:
+		return new OutputMavlinkV1(params);
+
+	case MNT_MODE_OUT_MAVLINK_V2:
+		return new OutputMavlinkV2(params);
+
+	case MNT_MODE_OUT_TO_GIMBAL_MANAGER:
+		return new OutputToGimbalManager(params);
+
+	default:
+		PX4_ERR("invalid output mode %" PRId32, mode);
+		return nullptr;
+	}
+}
 
 static int gimbal_thread_main(int argc, char *argv[])
 {
@@ -98,7 +125,6 @@ static int gimbal_thread_main(int argc, char *argv[])
 
 	if (!initialize_params(param_handles, params)) {
 		PX4_ERR("could not get mount parameters!");
-		delete g_thread_data->test_input;
 		return -1;
 	}
 
@@ -113,7 +139,7 @@ static int gimbal_thread_main(int argc, char *argv[])
 	thread_data.input_objs[thread_data.input_objs_len++] = thread_data.test_input;
 
 	switch (params.mnt_mode_in) {
-	case 0:
+	case MNT_MODE_IN_AUTO:
 		// Automatic
 		// MAVLINK_V2 as well as RC input are supported together.
 		// Whichever signal is updated last, gets control, for RC there is a deadzone
@@ -123,20 +149,24 @@ static int gimbal_thread_main(int argc, char *argv[])
 		thread_data.input_objs[thread_data.input_objs_len++] = new InputRC(params);
 		break;
 
-	case 1: // RC only
+	case MNT_MODE_IN_RC: // RC only
 		thread_data.input_objs[thread_data.input_objs_len++] = new InputRC(params);
 		break;
 
-	case 2: // MAVLINK_ROI commands only (to be deprecated)
+	case MNT_MODE_IN_MAVLINK_ROI: // MAVLINK_ROI commands only (to be deprecated)
 		thread_data.input_objs[thread_data.input_objs_len++] = new InputMavlinkROI(params);
 		break;
 
-	case 3: // MAVLINK_DO_MOUNT commands only (to be deprecated)
+	case MNT_MODE_IN_MAVLINK_DO_MOUNT: // MAVLINK_DO_MOUNT commands only (to be deprecated)
 		thread_data.input_objs[thread_data.input_objs_len++] = new InputMavlinkCmdMount(params);
 		break;
 
-	case 4: //MAVLINK_V2
+	case MNT_MODE_IN_MAVLINK_V2: //MAVLINK_V2
 		thread_data.input_objs[thread_data.input_objs_len++] = new InputMavlinkGimbalV2(params);
+		break;
+
+	case MNT_MODE_IN_FIXED: // Fixed world-frame attitude, not user controllable
+		thread_data.input_objs[thread_data.input_objs_len++] = new InputFixed(params);
 		break;
 
 	default:
@@ -164,38 +194,40 @@ static int gimbal_thread_main(int argc, char *argv[])
 		}
 	}
 
-	switch (params.mnt_mode_out) {
-	case 0: //AUX
-		thread_data.output_obj = new OutputRC(params);
+	const int32_t out_modes[output_objs_len_max] = {params.mnt_mode_out, params.mnt_mode_out2};
 
-		if (!thread_data.output_obj) { alloc_failed = true; }
-
-		break;
-
-	case 1: //MAVLink gimbal v1 protocol
-		thread_data.output_obj = new OutputMavlinkV1(params);
-
-		if (!thread_data.output_obj) { alloc_failed = true; }
-
-		break;
-
-	case 2: //MAVLink gimbal v2 protocol
-		thread_data.output_obj = new OutputMavlinkV2(params);
-
-		if (!thread_data.output_obj) { alloc_failed = true; }
-
-		break;
-
-	default:
-		PX4_ERR("invalid output mode %" PRId32, params.mnt_mode_out);
-		thread_should_exit.store(true);
-		break;
-	}
-
-	if (alloc_failed) {
-		PX4_ERR("output memory allocation failed");
+	// The two outputs must use different modes: two instances of the same output
+	// would fight over the same device/topic (e.g. two AUX outputs both driving
+	// gimbal_controls).
+	if (params.mnt_mode_out2 != MNT_MODE_OUT_DISABLED && params.mnt_mode_out2 == params.mnt_mode_out) {
+		PX4_ERR("MNT_MODE_OUT2 must differ from MNT_MODE_OUT");
 		thread_should_exit.store(true);
 	}
+
+	for (int i = 0; i < output_objs_len_max && !thread_should_exit.load(); ++i) {
+		if (out_modes[i] == MNT_MODE_OUT_DISABLED) {
+			continue;
+		}
+
+		OutputBase *output = create_output(out_modes[i], params);
+
+		if (!output) {
+			// Invalid mode already logged by create_output().
+			thread_should_exit.store(true);
+			break;
+		}
+
+		thread_data.output_objs[thread_data.output_objs_len++] = output;
+	}
+
+	if (thread_data.output_objs_len == 0) {
+		PX4_ERR("no output configured");
+		thread_should_exit.store(true);
+	}
+
+	const bool any_aux_output =
+		(params.mnt_mode_out == MNT_MODE_OUT_AUX) || (params.mnt_mode_out2 == MNT_MODE_OUT_AUX);
+	const unsigned int poll_timeout_ms = any_aux_output ? 10 : 20;
 
 	while (!thread_should_exit.load()) {
 
@@ -205,13 +237,6 @@ static int gimbal_thread_main(int argc, char *argv[])
 			parameter_update_s pupdate;
 			parameter_update_sub.copy(&pupdate);
 			update_params(param_handles, params);
-		}
-
-		if (thread_data.last_input_active == -1) {
-			// Reset control as no one is active anymore, or yet.
-			thread_data.control_data.sysid_primary_control = 0;
-			thread_data.control_data.compid_primary_control = 0;
-			thread_data.control_data.device_compid = 0;
 		}
 
 		InputBase::UpdateResult update_result = InputBase::UpdateResult::NoUpdate;
@@ -226,7 +251,7 @@ static int gimbal_thread_main(int argc, char *argv[])
 				const bool already_active = (thread_data.last_input_active == i);
 				// poll only on active input to reduce latency, or on all if none is active
 				const unsigned int poll_timeout =
-					(already_active || thread_data.last_input_active == -1) ? 20 : 0;
+					(already_active || thread_data.last_input_active == -1) ? poll_timeout_ms : 0;
 
 				update_result = thread_data.input_objs[i]->update(poll_timeout, thread_data.control_data, already_active);
 
@@ -261,25 +286,49 @@ static int gimbal_thread_main(int argc, char *argv[])
 				}
 			}
 
-			if (params.mnt_do_stab == 1) {
-				thread_data.output_obj->set_stabilize(true, true, true);
+			bool stabilize[3];
 
-			} else if (params.mnt_do_stab == 2) {
-				thread_data.output_obj->set_stabilize(false, false, true);
+			switch (params.mnt_do_stab) {
+			case MntDoStabilize::ALL_AXES:
+				stabilize[0] = true; stabilize[1] = true; stabilize[2] = true;
+				break;
 
-			} else {
-				thread_data.output_obj->set_stabilize(false, false, false);
+			case MntDoStabilize::YAW_LOCK:
+				stabilize[0] = false; stabilize[1] = false; stabilize[2] = true;
+				break;
+
+			case MntDoStabilize::PITCH_LOCK:
+				stabilize[0] = false; stabilize[1] = true; stabilize[2] = false;
+				break;
+
+			default:
+				stabilize[0] = false; stabilize[1] = false; stabilize[2] = false;
+				break;
 			}
 
-			// Update output
-			thread_data.output_obj->update(
-				thread_data.control_data,
-				update_result != InputBase::UpdateResult::NoUpdate, thread_data.control_data.device_compid);
+			// The setpoint timeout operates on control_data and is independent of the
+			// output, so it only needs to run once for the shared control_data.
+			if (thread_data.output_objs[0]->check_and_handle_setpoint_timeout(
+				    thread_data.control_data, hrt_absolute_time())) {
+				// Without flagging an update the changes are not processed in the output
+				update_result = InputBase::UpdateResult::UpdatedActive;
+			}
 
-			// Only publish the mount orientation if the mode is not mavlink v1 or v2
-			// If the gimbal speaks mavlink it publishes its own orientation.
-			if (params.mnt_mode_out != 1 && params.mnt_mode_out != 2) { // 1 = MAVLink v1, 2 = MAVLink v2
-				thread_data.output_obj->publish();
+			const bool new_setpoints = (update_result != InputBase::UpdateResult::NoUpdate);
+
+			// Fan the same setpoints out to all configured outputs.
+			for (int i = 0; i < thread_data.output_objs_len; ++i) {
+				OutputBase *output = thread_data.output_objs[i];
+
+				output->set_stabilize(stabilize[0], stabilize[1], stabilize[2]);
+
+				output->update(thread_data.control_data, new_setpoints, thread_data.control_data.device_compid);
+
+				// Only publish the mount orientation for outputs that don't report it
+				// themselves. A MAVLink gimbal publishes its own orientation.
+				if (output->publishes_mount_orientation()) {
+					output->publish();
+				}
 			}
 
 		} else {
@@ -299,10 +348,14 @@ static int gimbal_thread_main(int argc, char *argv[])
 
 	thread_data.input_objs_len = 0;
 
-	if (thread_data.output_obj) {
-		delete (thread_data.output_obj);
-		thread_data.output_obj = nullptr;
+	for (int i = 0; i < output_objs_len_max; ++i) {
+		if (thread_data.output_objs[i]) {
+			delete (thread_data.output_objs[i]);
+			thread_data.output_objs[i] = nullptr;
+		}
 	}
+
+	thread_data.output_objs_len = 0;
 
 	thread_running.store(false);
 	return 0;
@@ -371,27 +424,77 @@ int gimbal_main(int argc, char *argv[])
 		if (thread_running.load() && g_thread_data && g_thread_data->test_input) {
 
 			if (argc >= 4) {
-				bool found_axis = false;
-				const char *axis_names[3] = {"roll", "pitch", "yaw"};
-				int angles[3] = { 0, 0, 0 };
+
+				float roll_deg = 0.0f;
+				float pitch_deg = 0.0f;
+				float yaw_deg = 0.0f;
+				float rollrate_deg_s = 0.0f;
+				float pitchrate_deg_s = 0.0f;
+				float yawrate_deg_s = 0.0f;
+
+				bool angles_set = false;
+				bool rates_set = false;
 
 				for (int arg_i = 2 ; arg_i < (argc - 1); ++arg_i) {
-					for (int axis_i = 0; axis_i < 3; ++axis_i) {
-						if (!strcmp(argv[arg_i], axis_names[axis_i])) {
-							int angle_deg = (int)strtol(argv[arg_i + 1], nullptr, 0);
-							angles[axis_i] = angle_deg;
-							found_axis = true;
-						}
+
+					if (!strcmp(argv[arg_i], "roll")) {
+						roll_deg = (int)strtof(argv[arg_i + 1], nullptr);
+						angles_set = true;
+
+					} else if (!strcmp(argv[arg_i], "pitch")) {
+						pitch_deg = (int)strtof(argv[arg_i + 1], nullptr);
+						angles_set = true;
+
+					} else if (!strcmp(argv[arg_i], "yaw")) {
+						yaw_deg = (int)strtof(argv[arg_i + 1], nullptr);
+						angles_set = true;
+
+					} else if (!strcmp(argv[arg_i], "rollrate")) {
+						rollrate_deg_s = (int)strtof(argv[arg_i + 1], nullptr);
+						rates_set = true;
+
+					} else if (!strcmp(argv[arg_i], "pitchrate")) {
+						pitchrate_deg_s = (int)strtof(argv[arg_i + 1], nullptr);
+						rates_set = true;
+
+					} else if (!strcmp(argv[arg_i], "yawrate")) {
+						yawrate_deg_s = (int)strtof(argv[arg_i + 1], nullptr);
+						rates_set = true;
+
+					} else {
+						PX4_ERR("Unknown argument: %s", argv[arg_i]);
+						usage();
+						return -1;
 					}
 				}
 
-				if (!found_axis) {
+				if (angles_set && rates_set) {
+					PX4_ERR("This driver doesn't support both, angles and rates, to be set");
+					usage();
+					return -1;
+
+				} else if (angles_set) {
+					g_thread_data->test_input->set_test_input_angles(
+						roll_deg,
+						pitch_deg,
+						yaw_deg
+					);
+					return 0;
+
+				} else if (rates_set) {
+
+					g_thread_data->test_input->set_test_input_angle_rates(
+						rollrate_deg_s,
+						pitchrate_deg_s,
+						yawrate_deg_s
+					);
+					return 0;
+
+				} else {
+					PX4_ERR("No angles or angle rates set");
 					usage();
 					return -1;
 				}
-
-				g_thread_data->test_input->set_test_input(angles[0], angles[1], angles[2]);
-				return 0;
 			}
 
 		} else {
@@ -456,8 +559,10 @@ int gimbal_main(int argc, char *argv[])
 
 			}
 
-			if (g_thread_data->output_obj) {
-				g_thread_data->output_obj->print_status();
+			if (g_thread_data->output_objs_len > 0) {
+				for (int i = 0; i < g_thread_data->output_objs_len; ++i) {
+					g_thread_data->output_objs[i]->print_status();
+				}
 
 			} else {
 				PX4_INFO("Output: None");
@@ -479,18 +584,17 @@ void update_params(ParameterHandles &param_handles, Parameters &params)
 {
 	param_get(param_handles.mnt_mode_in, &params.mnt_mode_in);
 	param_get(param_handles.mnt_mode_out, &params.mnt_mode_out);
+	param_get(param_handles.mnt_mode_out2, &params.mnt_mode_out2);
 	param_get(param_handles.mnt_mav_sysid_v1, &params.mnt_mav_sysid_v1);
 	param_get(param_handles.mnt_mav_compid_v1, &params.mnt_mav_compid_v1);
 	param_get(param_handles.mnt_man_pitch, &params.mnt_man_pitch);
 	param_get(param_handles.mnt_man_roll, &params.mnt_man_roll);
 	param_get(param_handles.mnt_man_yaw, &params.mnt_man_yaw);
 	param_get(param_handles.mnt_do_stab, &params.mnt_do_stab);
-	param_get(param_handles.mnt_range_pitch, &params.mnt_range_pitch);
+	param_get(param_handles.mnt_max_pitch, &params.mnt_max_pitch);
+	param_get(param_handles.mnt_min_pitch, &params.mnt_min_pitch);
 	param_get(param_handles.mnt_range_roll, &params.mnt_range_roll);
 	param_get(param_handles.mnt_range_yaw, &params.mnt_range_yaw);
-	param_get(param_handles.mnt_off_pitch, &params.mnt_off_pitch);
-	param_get(param_handles.mnt_off_roll, &params.mnt_off_roll);
-	param_get(param_handles.mnt_off_yaw, &params.mnt_off_yaw);
 	param_get(param_handles.mav_sysid, &params.mav_sysid);
 	param_get(param_handles.mav_compid, &params.mav_compid);
 	param_get(param_handles.mnt_rate_pitch, &params.mnt_rate_pitch);
@@ -498,24 +602,25 @@ void update_params(ParameterHandles &param_handles, Parameters &params)
 	param_get(param_handles.mnt_rc_in_mode, &params.mnt_rc_in_mode);
 	param_get(param_handles.mnt_lnd_p_min, &params.mnt_lnd_p_min);
 	param_get(param_handles.mnt_lnd_p_max, &params.mnt_lnd_p_max);
+	param_get(param_handles.mnt_tau, &params.mnt_tau);
+	param_get(param_handles.mnt_fixed_pitch, &params.mnt_fixed_pitch);
 }
 
 bool initialize_params(ParameterHandles &param_handles, Parameters &params)
 {
 	param_handles.mnt_mode_in = param_find("MNT_MODE_IN");
 	param_handles.mnt_mode_out = param_find("MNT_MODE_OUT");
+	param_handles.mnt_mode_out2 = param_find("MNT_MODE_OUT2");
 	param_handles.mnt_mav_sysid_v1 = param_find("MNT_MAV_SYSID");
 	param_handles.mnt_mav_compid_v1 = param_find("MNT_MAV_COMPID");
 	param_handles.mnt_man_pitch = param_find("MNT_MAN_PITCH");
 	param_handles.mnt_man_roll = param_find("MNT_MAN_ROLL");
 	param_handles.mnt_man_yaw = param_find("MNT_MAN_YAW");
 	param_handles.mnt_do_stab = param_find("MNT_DO_STAB");
-	param_handles.mnt_range_pitch = param_find("MNT_RANGE_PITCH");
+	param_handles.mnt_max_pitch = param_find("MNT_MAX_PITCH");
+	param_handles.mnt_min_pitch = param_find("MNT_MIN_PITCH");
 	param_handles.mnt_range_roll = param_find("MNT_RANGE_ROLL");
 	param_handles.mnt_range_yaw = param_find("MNT_RANGE_YAW");
-	param_handles.mnt_off_pitch = param_find("MNT_OFF_PITCH");
-	param_handles.mnt_off_roll = param_find("MNT_OFF_ROLL");
-	param_handles.mnt_off_yaw = param_find("MNT_OFF_YAW");
 	param_handles.mav_sysid = param_find("MAV_SYS_ID");
 	param_handles.mav_compid = param_find("MAV_COMP_ID");
 	param_handles.mnt_rate_pitch = param_find("MNT_RATE_PITCH");
@@ -523,28 +628,31 @@ bool initialize_params(ParameterHandles &param_handles, Parameters &params)
 	param_handles.mnt_rc_in_mode = param_find("MNT_RC_IN_MODE");
 	param_handles.mnt_lnd_p_min = param_find("MNT_LND_P_MIN");
 	param_handles.mnt_lnd_p_max = param_find("MNT_LND_P_MAX");
+	param_handles.mnt_tau = param_find("MNT_TAU");
+	param_handles.mnt_fixed_pitch = param_find("MNT_FIXED_PITCH");
 
 	if (param_handles.mnt_mode_in == PARAM_INVALID ||
 	    param_handles.mnt_mode_out == PARAM_INVALID ||
+	    param_handles.mnt_mode_out2 == PARAM_INVALID ||
 	    param_handles.mnt_mav_sysid_v1 == PARAM_INVALID ||
 	    param_handles.mnt_mav_compid_v1 == PARAM_INVALID ||
 	    param_handles.mnt_man_pitch == PARAM_INVALID ||
 	    param_handles.mnt_man_roll == PARAM_INVALID ||
 	    param_handles.mnt_man_yaw == PARAM_INVALID ||
 	    param_handles.mnt_do_stab == PARAM_INVALID ||
-	    param_handles.mnt_range_pitch == PARAM_INVALID ||
+	    param_handles.mnt_max_pitch == PARAM_INVALID ||
+	    param_handles.mnt_min_pitch == PARAM_INVALID ||
 	    param_handles.mnt_range_roll == PARAM_INVALID ||
 	    param_handles.mnt_range_yaw == PARAM_INVALID ||
-	    param_handles.mnt_off_pitch == PARAM_INVALID ||
-	    param_handles.mnt_off_roll == PARAM_INVALID ||
-	    param_handles.mnt_off_yaw == PARAM_INVALID ||
 	    param_handles.mav_sysid == PARAM_INVALID ||
 	    param_handles.mav_compid == PARAM_INVALID ||
 	    param_handles.mnt_rate_pitch == PARAM_INVALID ||
 	    param_handles.mnt_rate_yaw == PARAM_INVALID ||
 	    param_handles.mnt_rc_in_mode == PARAM_INVALID ||
 	    param_handles.mnt_lnd_p_min == PARAM_INVALID ||
-	    param_handles.mnt_lnd_p_max == PARAM_INVALID
+	    param_handles.mnt_lnd_p_max == PARAM_INVALID ||
+	    param_handles.mnt_tau == PARAM_INVALID ||
+	    param_handles.mnt_fixed_pitch == PARAM_INVALID
 	   ) {
 		return false;
 	}
@@ -561,7 +669,7 @@ static void usage()
 Mount/gimbal Gimbal control driver. It maps several different input methods (eg. RC or MAVLink) to a configured
 output (eg. AUX channels or MAVLink).
 
-Documentation how to use it is on the [gimbal_control](https://docs.px4.io/main/en/advanced/gimbal_control.html) page.
+Documentation how to use it is on the [gimbal_control](../advanced/gimbal_control.md) page.
 
 ### Examples
 Test the output by setting a angles (all omitted axes are set to 0):
@@ -575,5 +683,6 @@ $ gimbal test pitch -45 yaw 30
 	PRINT_MODULE_USAGE_ARG("<sysid> <compid>", "MAVLink system ID and MAVLink component ID", false);
 	PRINT_MODULE_USAGE_COMMAND_DESCR("test", "Test the output: set a fixed angle for one or multiple axes (gimbal must be running)");
 	PRINT_MODULE_USAGE_ARG("roll|pitch|yaw <angle>", "Specify an axis and an angle in degrees", false);
+	PRINT_MODULE_USAGE_ARG("rollrate|pitchrate|yawrate <angle rate>", "Specify an axis and an angle rate in degrees / second", false);
 	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
 }

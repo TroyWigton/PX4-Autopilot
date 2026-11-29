@@ -45,7 +45,7 @@
 #include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
 #include <px4_platform_common/sem.hpp>
 
-#include <crc32.h>
+#include <nuttx/crc32.h>
 
 #include <drivers/device/device.h>
 #include <drivers/drv_hrt.h>
@@ -78,7 +78,7 @@
 
 #include <debug.h>
 
-#include <modules/px4iofirmware/protocol.h>
+#include <lib/px4io_protocol/protocol.h>
 
 #include "uploader.h"
 
@@ -99,9 +99,11 @@ using namespace time_literals;
  *
  * Encapsulates PX4FMU to PX4IO communications modeled as file operations.
  */
-class PX4IO : public cdev::CDev, public ModuleBase<PX4IO>, public OutputModuleInterface
+class PX4IO : public cdev::CDev, public ModuleBase, public OutputModuleInterface
 {
 public:
+	static Descriptor desc;
+
 	/**
 	 * Constructor.
 	 *
@@ -153,8 +155,7 @@ public:
 
 	uint16_t		system_status() const { return _status; }
 
-	bool updateOutputs(bool stop_motors, uint16_t outputs[MAX_ACTUATORS], unsigned num_outputs,
-			   unsigned num_control_groups_updated) override;
+	bool updateOutputs(float outputs[MAX_ACTUATORS], unsigned num_outputs, unsigned num_control_groups_updated) override;
 
 private:
 	void Run() override;
@@ -335,10 +336,11 @@ private:
 		(ParamInt<px4::params::RC_RSSI_PWM_CHAN>) _param_rc_rssi_pwm_chan,
 		(ParamInt<px4::params::RC_RSSI_PWM_MAX>) _param_rc_rssi_pwm_max,
 		(ParamInt<px4::params::RC_RSSI_PWM_MIN>) _param_rc_rssi_pwm_min,
-		(ParamInt<px4::params::SENS_EN_THERMAL>) _param_sens_en_themal,
-		(ParamInt<px4::params::SYS_HITL>) _param_sys_hitl
+		(ParamInt<px4::params::SENS_EN_THERMAL>) _param_sens_en_thermal
 	)
 };
+
+ModuleBase::Descriptor PX4IO::desc{task_spawn, custom_command, print_usage};
 
 #define PX4IO_DEVICE_PATH	"/dev/px4io"
 
@@ -361,12 +363,22 @@ PX4IO::~PX4IO()
 	perf_free(_interface_write_perf);
 }
 
-bool PX4IO::updateOutputs(bool stop_motors, uint16_t outputs[MAX_ACTUATORS],
-			  unsigned num_outputs, unsigned num_control_groups_updated)
+bool PX4IO::updateOutputs(float outputs[MAX_ACTUATORS], unsigned num_outputs, unsigned num_control_groups_updated)
 {
+	uint16_t hw_outputs[MAX_ACTUATORS] {};
+
+	for (size_t i = 0; i < num_outputs; i++) {
+		if (!_mixing_output.isFunctionSet(i)) {
+			// do not run any signal on disabled channels
+			outputs[i] = 0;
+		}
+
+		hw_outputs[i] = static_cast<uint16_t>(lroundf(outputs[i]));
+	}
+
 	if (!_test_fmu_fail) {
 		/* output to the servos */
-		io_reg_set(PX4IO_PAGE_DIRECT_PWM, 0, outputs, num_outputs);
+		io_reg_set(PX4IO_PAGE_DIRECT_PWM, 0, hw_outputs, num_outputs);
 	}
 
 	return true;
@@ -440,23 +452,14 @@ int PX4IO::init()
 		_max_rc_input = input_rc_s::RC_INPUT_MAX_CHANNELS;
 	}
 
-	uint16_t reg = 0;
-
-	/* get IO's last seen FMU state */
-	ret = io_reg_get(PX4IO_PAGE_SETUP, PX4IO_P_SETUP_ARMING, &reg, sizeof(reg));
-
-	if (ret != OK) {
-		return ret;
-	}
-
 	/* dis-arm IO before touching anything */
-	io_reg_modify(PX4IO_PAGE_SETUP, PX4IO_P_SETUP_ARMING, PX4IO_P_SETUP_ARMING_FMU_ARMED | PX4IO_P_SETUP_ARMING_LOCKDOWN,
-		      0);
+	ret = io_reg_modify(PX4IO_PAGE_SETUP, PX4IO_P_SETUP_ARMING, PX4IO_P_SETUP_ARMING_FMU_ARMED | PX4IO_P_SETUP_ARMING_LOCKDOWN,
+			    0);
 
 	if (ret != OK) {
-		mavlink_log_critical(&_mavlink_log_pub, "IO RC config upload fail\t");
-		events::send(events::ID("px4io_io_rc_config_upload_failed"), events::Log::Critical,
-			     "IO RC config upload failed, aborting initialization");
+		mavlink_log_critical(&_mavlink_log_pub, "IO disarm failed\t");
+		events::send(events::ID("px4io_disarm_failed"), events::Log::Critical,
+			     "IO disarm failed, aborting initialization");
 		return ret;
 	}
 
@@ -467,9 +470,7 @@ int PX4IO::init()
 	}
 
 	/* try to claim the generic PWM output device node as well - it's OK if we fail at this */
-	if (_param_sys_hitl.get() <= 0) {
-		_mixing_output.setMaxTopicUpdateRate(MIN_TOPIC_UPDATE_INTERVAL);
-	}
+	_mixing_output.setMaxTopicUpdateRate(MIN_TOPIC_UPDATE_INTERVAL);
 
 	_px4io_status_pub.advertise();
 
@@ -496,7 +497,7 @@ void PX4IO::updateFailsafe()
 	uint16_t values[PX4IO_MAX_ACTUATORS] {};
 
 	for (unsigned i = 0; i < _max_actuators; i++) {
-		values[i] = _mixing_output.actualFailsafeValue(i);
+		values[i] = static_cast<uint16_t>(lroundf(_mixing_output.actualFailsafeValue(i)));
 	}
 
 	io_reg_set(PX4IO_PAGE_FAILSAFE_PWM, 0, values, _max_actuators);
@@ -508,7 +509,7 @@ void PX4IO::Run()
 		ScheduleClear();
 		_mixing_output.unregister();
 
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -518,9 +519,7 @@ void PX4IO::Run()
 	perf_count(_interval_perf);
 
 	/* if we have new control data from the ORB, handle it */
-	if (_param_sys_hitl.get() <= 0) {
-		_mixing_output.update();
-	}
+	_mixing_output.update();
 
 	if (hrt_elapsed_time(&_poll_last) >= 20_ms) {
 		/* run at 50 */
@@ -533,13 +532,11 @@ void PX4IO::Run()
 		io_publish_raw_rc();
 	}
 
-	if (_param_sys_hitl.get() <= 0) {
-		/* check updates on uORB topics and handle it */
-		if (_t_actuator_armed.updated()) {
-			io_set_arming_state();
+	/* check updates on uORB topics and handle it */
+	if (_t_actuator_armed.updated()) {
+		io_set_arming_state();
 
-			// TODO: throttle
-		}
+		// TODO: throttle
 	}
 
 	if (!_mixing_output.armed().armed) {
@@ -598,9 +595,9 @@ void PX4IO::Run()
 			/* Tell IO that it can terminate the flight if FMU is not responding or if a failure has been reported by the FailureDetector logic */
 			io_reg_set(PX4IO_PAGE_SETUP, PX4IO_P_SETUP_ENABLE_FLIGHTTERMINATION, !disable_flighttermination);
 
-			if (_param_sens_en_themal.get() != _thermal_control || _param_update_force) {
+			if (_param_sens_en_thermal.get() != _thermal_control || _param_update_force) {
 
-				_thermal_control = _param_sens_en_themal.get();
+				_thermal_control = _param_sens_en_thermal.get();
 				/* set power management state for thermal */
 				uint16_t tctrl;
 
@@ -705,7 +702,7 @@ void PX4IO::update_params()
 						if (output_function >= (int)OutputFunction::Servo1
 						    && output_function <= (int)OutputFunction::ServoMax) { // Function got set to a servo
 							int32_t val = 1500;
-							PX4_INFO("Setting channel %i disarmed to %i", (int) val, i);
+							PX4_INFO("Setting channel %i disarmed to %i", (int)i + 1, (int)val);
 							param_set(_mixing_output.disarmedParamHandle(i), &val);
 
 							// If the whole timer group was not set previously, then set the pwm rate to 50 Hz
@@ -726,7 +723,7 @@ void PX4IO::update_params()
 
 									if (param_get(handle, &tim_config) == 0 && tim_config == 400) {
 										tim_config = 50;
-										PX4_INFO("setting timer %i to %i Hz", timer, (int) tim_config);
+										PX4_INFO("Setting timer %i to %i Hz", timer, (int)tim_config);
 										param_set(handle, &tim_config);
 									}
 								}
@@ -737,10 +734,10 @@ void PX4IO::update_params()
 						if (output_function >= (int)OutputFunction::Motor1
 						    && output_function <= (int)OutputFunction::MotorMax) { // Function got set to a motor
 							int32_t val = 1100;
-							PX4_INFO("Setting channel %i minimum to %i", (int) val, i);
+							PX4_INFO("Setting channel %i minimum to %i", (int)i + 1, (int)val);
 							param_set(_mixing_output.minParamHandle(i), &val);
 							val = 1900;
-							PX4_INFO("Setting channel %i maximum to %i", (int) val, i);
+							PX4_INFO("Setting channel %i maximum to %i", (int)i + 1, (int)val);
 							param_set(_mixing_output.maxParamHandle(i), &val);
 						}
 					}
@@ -791,29 +788,21 @@ PX4IO::io_set_arming_state()
 			clear |= PX4IO_P_SETUP_ARMING_FMU_PREARMED;
 		}
 
-		if ((armed.lockdown || armed.manual_lockdown) && !_lockdown_override) {
+		if ((armed.lockdown || armed.kill) && !_lockdown_override) {
 			set |= PX4IO_P_SETUP_ARMING_LOCKDOWN;
 			_lockdown_override = true;
 
-		} else if (!(armed.lockdown || armed.manual_lockdown) && _lockdown_override) {
+		} else if (!(armed.lockdown || armed.kill) && _lockdown_override) {
 			clear |= PX4IO_P_SETUP_ARMING_LOCKDOWN;
 			_lockdown_override = false;
 		}
 
-		if (armed.force_failsafe) {
-			set |= PX4IO_P_SETUP_ARMING_FORCE_FAILSAFE;
+		if (armed.termination) {
+			set |= PX4IO_P_SETUP_ARMING_TERMINATION;
 
 		} else {
-			clear |= PX4IO_P_SETUP_ARMING_FORCE_FAILSAFE;
+			clear |= PX4IO_P_SETUP_ARMING_TERMINATION;
 		}
-
-		// XXX this is for future support in the commander
-		// but can be removed if unneeded
-		// if (armed.termination_failsafe) {
-		// 	set |= PX4IO_P_SETUP_ARMING_TERMINATION_FAILSAFE;
-		// } else {
-		// 	clear |= PX4IO_P_SETUP_ARMING_TERMINATION_FAILSAFE;
-		// }
 
 		if (armed.ready_to_arm) {
 			set |= PX4IO_P_SETUP_ARMING_IO_ARM_OK;
@@ -996,7 +985,7 @@ int PX4IO::io_get_status()
 		status.arming_fmu_prearmed         = SETUP_ARMING & PX4IO_P_SETUP_ARMING_FMU_PREARMED;
 		status.arming_failsafe_custom      = SETUP_ARMING & PX4IO_P_SETUP_ARMING_FAILSAFE_CUSTOM;
 		status.arming_lockdown             = SETUP_ARMING & PX4IO_P_SETUP_ARMING_LOCKDOWN;
-		status.arming_force_failsafe       = SETUP_ARMING & PX4IO_P_SETUP_ARMING_FORCE_FAILSAFE;
+		status.arming_termination          = SETUP_ARMING & PX4IO_P_SETUP_ARMING_TERMINATION;
 		status.arming_termination_failsafe = SETUP_ARMING & PX4IO_P_SETUP_ARMING_TERMINATION_FAILSAFE;
 
 		for (unsigned i = 0; i < _max_actuators; i++) {
@@ -1038,7 +1027,10 @@ int PX4IO::io_publish_raw_rc()
 	const bool rc_updated = (rc_valid_update_count != _rc_valid_update_count);
 	_rc_valid_update_count = rc_valid_update_count;
 
-	if (!rc_updated) {
+	// only publish if the IO status indicates that the RC is OK
+	const uint16_t status_rc_ok = _status & PX4IO_P_STATUS_FLAGS_RC_OK;
+
+	if (!rc_updated | !status_rc_ok) {
 		return 0;
 	}
 
@@ -1235,8 +1227,8 @@ int PX4IO::io_reg_modify(uint8_t page, uint8_t offset, uint16_t clearbits, uint1
 int PX4IO::print_status()
 {
 	/* basic configuration */
-	printf("protocol %" PRIu32 " hardware %" PRIu32 " bootloader %" PRIu32 " buffer %" PRIu32 "B crc 0x%04" PRIu32 "%04"
-	       PRIu32 "\n",
+	printf("protocol %" PRIu32 " hardware %" PRIu32 " bootloader %" PRIu32 " buffer %" PRIu32 "B crc 0x%04" PRIx32 "%04"
+	       PRIx32 "\n",
 	       io_reg_get(PX4IO_PAGE_CONFIG, PX4IO_P_CONFIG_PROTOCOL_VERSION),
 	       io_reg_get(PX4IO_PAGE_CONFIG, PX4IO_P_CONFIG_HARDWARE_VERSION),
 	       io_reg_get(PX4IO_PAGE_CONFIG, PX4IO_P_CONFIG_BOOTLOADER_VERSION),
@@ -1518,7 +1510,8 @@ int PX4IO::bind(int argc, char *argv[])
 		pulses = atoi(argv[1]);
 	}
 
-	get_instance()->ioctl(nullptr, DSM_BIND_START, pulses);
+	get_instance<PX4IO>(desc)->ioctl(nullptr, DSM_BIND_START, pulses);
+
 	return 0;
 }
 
@@ -1534,8 +1527,8 @@ int PX4IO::task_spawn(int argc, char *argv[])
 	PX4IO *instance = new PX4IO(interface);
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init() == PX4_OK) {
 			return PX4_OK;
@@ -1546,8 +1539,8 @@ int PX4IO::task_spawn(int argc, char *argv[])
 	}
 
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
@@ -1561,7 +1554,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 	}
 
 	if (!strcmp(verb, "checkcrc")) {
-		if (is_running()) {
+		if (is_running(desc)) {
 			PX4_ERR("io must be stopped");
 			return 1;
 		}
@@ -1571,7 +1564,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 
 	if (!strcmp(verb, "update")) {
 
-		if (is_running()) {
+		if (is_running(desc)) {
 			PX4_ERR("io must be stopped");
 			return 1;
 		}
@@ -1661,7 +1654,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 
 
 	/* commands below here require a started driver */
-	if (!is_running()) {
+	if (!is_running(desc)) {
 		PX4_ERR("not running");
 		return 1;
 	}
@@ -1673,7 +1666,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 		}
 
 		uint8_t level = atoi(argv[1]);
-		int ret = get_instance()->ioctl(nullptr, PX4IO_SET_DEBUG, level);
+		int ret = get_instance<PX4IO>(desc)->ioctl(nullptr, PX4IO_SET_DEBUG, level);
 
 		if (ret != 0) {
 			PX4_ERR("SET_DEBUG failed: %d", ret);
@@ -1685,7 +1678,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 	}
 
 	if (!strcmp(verb, "bind")) {
-		if (!is_running()) {
+		if (!is_running(desc)) {
 			PX4_ERR("io must be running");
 			return 1;
 		}
@@ -1694,7 +1687,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 	}
 
 	if (!strcmp(verb, "sbus1_out")) {
-		int ret = get_instance()->ioctl(nullptr, SBUS_SET_PROTO_VERSION, 1);
+		int ret = get_instance<PX4IO>(desc)->ioctl(nullptr, SBUS_SET_PROTO_VERSION, 1);
 
 		if (ret != 0) {
 			PX4_ERR("S.BUS v1 failed (%i)", ret);
@@ -1705,7 +1698,7 @@ int PX4IO::custom_command(int argc, char *argv[])
 	}
 
 	if (!strcmp(verb, "sbus2_out")) {
-		int ret = get_instance()->ioctl(nullptr, SBUS_SET_PROTO_VERSION, 2);
+		int ret = get_instance<PX4IO>(desc)->ioctl(nullptr, SBUS_SET_PROTO_VERSION, 2);
 
 		if (ret != 0) {
 			PX4_ERR("S.BUS v2 failed (%i)", ret);
@@ -1716,12 +1709,12 @@ int PX4IO::custom_command(int argc, char *argv[])
 	}
 
 	if (!strcmp(verb, "test_fmu_fail")) {
-		get_instance()->test_fmu_fail(true);
+		get_instance<PX4IO>(desc)->test_fmu_fail(true);
 		return 0;
 	}
 
 	if (!strcmp(verb, "test_fmu_ok")) {
-		get_instance()->test_fmu_fail(false);
+		get_instance<PX4IO>(desc)->test_fmu_fail(false);
 		return 0;
 	}
 
@@ -1737,7 +1730,15 @@ int PX4IO::print_usage(const char *reason)
 	PRINT_MODULE_DESCRIPTION(
 		R"DESCR_STR(
 ### Description
+
 Output driver communicating with the IO co-processor.
+
+On its RC input, the IO co-processor supports:
+- PPM (CPPM)
+- S.BUS and S.BUS2
+- Spektrum DSM / DSM2 / DSM-X (10-bit and 11-bit)
+- Yuneec ST24
+- Graupner SUMD
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("px4io", "driver");
@@ -1769,5 +1770,5 @@ extern "C" __EXPORT int px4io_main(int argc, char *argv[])
 		PX4_INFO("PX4IO Not Supported");
 		return -1;
 	}
-	return PX4IO::main(argc, argv);
+	return ModuleBase::main(PX4IO::desc, argc, argv);
 }

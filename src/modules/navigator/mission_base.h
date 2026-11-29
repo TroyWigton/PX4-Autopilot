@@ -43,6 +43,7 @@
 #include <drivers/drv_hrt.h>
 #include <px4_platform_common/module_params.h>
 #include <dataman_client/DatamanClient.hpp>
+#include <uORB/topics/geofence_status.h>
 #include <uORB/topics/mission.h>
 #include <uORB/topics/navigator_mission_item.h>
 #include <uORB/topics/parameter_update.h>
@@ -55,6 +56,7 @@
 #include <uORB/Publication.hpp>
 
 #include "mission_block.h"
+#include "mission_feasibility_checker.h"
 #include "navigation.h"
 
 using namespace time_literals;
@@ -64,13 +66,15 @@ class Navigator;
 class MissionBase : public MissionBlock, public ModuleParams
 {
 public:
-	MissionBase(Navigator *navigator, int32_t dataman_cache_size_signed);
+	MissionBase(Navigator *navigator, int32_t dataman_cache_size_signed, uint8_t navigator_state_id);
 	~MissionBase() override = default;
 
 	virtual void on_inactive() override;
 	virtual void on_inactivation() override;
 	virtual void on_activation() override;
 	virtual void on_active() override;
+
+	virtual bool isLanding();
 
 protected:
 
@@ -85,6 +89,7 @@ protected:
 		WORK_ITEM_TYPE_DEFAULT,		/**< default mission item */
 		WORK_ITEM_TYPE_CLIMB,		/**< takeoff before moving to waypoint */
 		WORK_ITEM_TYPE_MOVE_TO_LAND,	/**< move to land waypoint before descent */
+		WORK_ITEM_TYPE_ALIGN_TO_LAND,
 		WORK_ITEM_TYPE_ALIGN_HEADING,		/**< align for next waypoint */
 		WORK_ITEM_TYPE_TRANSITION_AFTER_TAKEOFF,
 		WORK_ITEM_TYPE_MOVE_TO_LAND_AFTER_TRANSITION,
@@ -96,71 +101,131 @@ protected:
 		MISSION_TYPE_MISSION
 	} _mission_type{MissionType::MISSION_TYPE_NONE};
 
+	enum class MissionTraversalType : uint8_t {
+		FollowMissionControlFlow = 0,
+		IgnoreDoJump,
+	};
+
 	/**
-	 * @brief Get the Previous Mission Position Items
+	 * @brief Get the previous mission position items using this mode's traversal policy.
 	 *
-	 * @param[in] start_index is the index from where to start searching the previous mission position items
-	 * @param[out] items_index is an array of indexes indicating the previous mission position items found
-	 * @param[out] num_found_items are the amount of previous position items found
-	 * @param[in] max_num_items are the maximum amount of previous position items to be searched
+	 * Convenience overload for callers that want the navigation mode default. Keep the
+	 * explicit traversal overload below for cases that intentionally need different semantics.
+	 *
+	 * @param[in] start_index Index from which to start searching backward
+	 * @param[out] items_index Array of the previous position item indices
+	 * @param[out] num_found_items Number of position items found
+	 * @param[in] max_num_items Maximum number of position items to collect
 	 */
 	void getPreviousPositionItems(int32_t start_index, int32_t items_index[], size_t &num_found_items,
 				      uint8_t max_num_items);
 	/**
-	 * @brief Get the next mission item containing a position setpoint
+	 * @brief Get the previous mission position items using an explicit traversal policy.
 	 *
-	 * @param[in] start_index is the index from where to start searching (first possible return index)
-	 * @param[out] items_index is an array of indexes indicating the next mission position items found
-	 * @param[out] num_found_items are the amount of next position items found
-	 * @param[in] max_num_items are the maximum amount of next position items to be searched
+	 * @param[in] start_index Index from which to start searching backward
+	 * @param[out] items_index Array of the previous position item indices
+	 * @param[out] num_found_items Number of position items found
+	 * @param[in] max_num_items Maximum number of position items to collect
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 */
+	void getPreviousPositionItems(int32_t start_index, int32_t items_index[], size_t &num_found_items,
+				      uint8_t max_num_items,
+				      MissionTraversalType traversal_type);
+	/**
+	 * @brief Get the next mission item containing a position setpoint using this mode's traversal policy.
+	 *
+	 * @param[in] start_index Index from which to start searching forward
+	 * @param[out] items_index Array of the next position item indices
+	 * @param[out] num_found_items Number of position items found
+	 * @param[in] max_num_items Maximum number of position items to collect
 	 */
 	void getNextPositionItems(int32_t start_index, int32_t items_index[], size_t &num_found_items,
 				  uint8_t max_num_items);
 	/**
-	 * @brief Has Mission a Land Start or Land Item
+	 * @brief Get the next mission item containing a position setpoint using an explicit traversal policy.
 	 *
-	 * @return true If mission has a land start of land item and a land item
+	 * @param[in] start_index Index from which to start searching forward
+	 * @param[out] items_index Array of the next position item indices
+	 * @param[out] num_found_items Number of position items found
+	 * @param[in] max_num_items Maximum number of position items to collect
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 */
+	void getNextPositionItems(int32_t start_index, int32_t items_index[], size_t &num_found_items,
+				  uint8_t max_num_items,
+				  MissionTraversalType traversal_type);
+	/**
+	 * @brief Mission has a land start, a land, and is valid
+	 *
+	 * @return true If mission has a land start and a land item and is valid
 	 * @return false otherwise
 	 */
-	bool hasMissionLandStart() const { return _mission.land_start_index > 0 && _mission.land_index > 0;};
+	bool hasMissionLandStart() const { return _mission.land_start_index >= 0 && _mission.land_index >= 0 && isMissionValid();};
 	/**
-	 * @brief Go to next Mission Item
+	 * @brief Go to next Mission Item using this mode's traversal policy.
 	 * Go to next non jump mission item
 	 *
-	 * @param[in] execute_jump Flag indicating if a jump should be executed or ignored
 	 * @return PX4_OK if next mission item exists, PX4_ERR otherwise
 	 */
-	int goToNextItem(bool execute_jump);
+	int goToNextItem();
 	/**
-	 * @brief Go to previous Mission Item
+	 * @brief Go to next Mission Item using an explicit traversal policy.
+	 * Go to next non jump mission item
+	 *
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 * @return PX4_OK if next mission item exists, PX4_ERR otherwise
+	 */
+	int goToNextItem(MissionTraversalType traversal_type);
+	/**
+	 * @brief Go to previous Mission Item using this mode's traversal policy.
 	 * Go to previous non jump mission item
-	 * @param[in] execute_jump Flag indicating if a jump should be executed or ignored
+	 *
 	 * @return PX4_OK if previous mission item exists, PX4_ERR otherwise
 	 */
-	int goToPreviousItem(bool execute_jump);
+	int goToPreviousItem();
+	/**
+	 * @brief Go to previous Mission Item using an explicit traversal policy.
+	 * Go to previous non jump mission item
+	 *
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 * @return PX4_OK if previous mission item exists, PX4_ERR otherwise
+	 */
+	int goToPreviousItem(MissionTraversalType traversal_type);
 	/**
 	 * @brief Go to Mission Item
 	 *
 	 * @param[in] index Index of the mission item to go to
-	 * @param[in] execute_jump Flag indicating if a jump should be executed of ignored
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
 	 * @param[in] mission_direction_backward Flag indicating if a mission is flown backward
 	 * @return PX4_OK if the mission item exists, PX4_ERR otherwise
 	 */
-	int goToItem(int32_t index, bool execute_jump, bool mission_direction_backward = false);
+	int goToItem(int32_t index, MissionTraversalType traversal_type = MissionTraversalType::FollowMissionControlFlow,
+		     bool mission_direction_backward = false);
 	/**
-	 * @brief Go To Previous Mission Position Item
+	 * @brief Go To Previous Mission Position Item using this mode's traversal policy.
 	 *
-	 * @param[in] execute_jump Flag indicating if a jump should be executed or ignored
 	 * @return PX4_OK if previous mission item exists, PX4_ERR otherwise
 	 */
-	int goToPreviousPositionItem(bool execute_jump);
+	int goToPreviousPositionItem();
 	/**
-	 * @brief Go To Next Mission Position Item
+	 * @brief Go To Previous Mission Position Item using an explicit traversal policy.
 	 *
-	 * @param[in] execute_jump Flag indicating if a jump should be executed or ignored
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 * @return PX4_OK if previous mission item exists, PX4_ERR otherwise
+	 */
+	int goToPreviousPositionItem(MissionTraversalType traversal_type);
+	/**
+	 * @brief Go To Next Mission Position Item using this mode's traversal policy.
+	 *
 	 * @return PX4_OK if next mission item exists, PX4_ERR otherwise
 	 */
-	int goToNextPositionItem(bool execute_jump);
+	int goToNextPositionItem();
+	/**
+	 * @brief Go To Next Mission Position Item using an explicit traversal policy.
+	 *
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 * @return PX4_OK if next mission item exists, PX4_ERR otherwise
+	 */
+	int goToNextPositionItem(MissionTraversalType traversal_type);
 	/**
 	 * @brief Go to Mission Land Start Item
 	 *
@@ -185,11 +250,6 @@ protected:
 	 */
 	int initMission();
 	/**
-	 * @brief Reset Mission
-	 *
-	 */
-	void resetMission();
-	/**
 	 * @brief Reset Mission Jump Counter of Mission Jump Items
 	 *
 	 */
@@ -199,33 +259,44 @@ protected:
 	 *
 	 * @param[out] mission_index Index of the mission item
 	 * @param[out] mission The return mission item
-	 * @param execute_jump Flag indicating if a jump item should be executed or ignored
+	 * @param traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
 	 * @param write_jumps Flag indicating if the jump counter should be updated
 	 * @param mission_direction_backward Flag indicating if the mission is flown backwards
 	 * @return PX4_OK if mission item could be loaded, PX4_ERR otherwise
 	 */
-	int getNonJumpItem(int32_t &mission_index, mission_item_s &mission, bool execute_jump, bool write_jumps,
-			   bool mission_direction_backward = false);
+	int getNonJumpItem(int32_t &mission_index, mission_item_s &mission, MissionTraversalType traversal_type,
+			   bool write_jumps, bool mission_direction_backward = false);
 	/**
-	 * @brief Is Mission Parameters Valid
+	 * @brief Is Mission Valid
 	 *
-	 * @param mission Mission struct
-	 * @return true is mission parameters are valid
+	 * @return true is mission is valid
 	 * @return false otherwise
 	 */
-	bool isMissionValid(mission_s &mission) const;
+	bool isMissionValid() const;
+
+	enum class MissionCheckState : uint8_t {
+		Unchecked, ///< Inspect the inputs; a matching cached verdict may be reused.
+		Deferred,  ///< Retry even if the inputs match the cached verdict.
+		Complete   ///< The request was handled; the verdict may be valid or invalid.
+	};
 
 	/**
-	 * On mission update
-	 * Change behaviour after external mission update.
-	 * @param[in] has_mission_items_changed flag if the mission items have been changed.
+	 * Update the verdict in mission_result.valid and advance _mission_check_state.
+	 * Unless forced, the checks wait for Home, position and the mission's fence.
+	 * A pending fence load defers the check (even if forced).
+	 * @param[in] forced Check now even with unchanged inputs or without Home or position.
 	 */
-	void onMissionUpdate(bool has_mission_items_changed);
+	void check_mission_valid(bool forced = false);
 
 	/**
 	 * Update mission topic
 	 */
 	void update_mission();
+
+	/**
+	 * Whether update_mission() may start flying the mission items now
+	 */
+	virtual bool canStartMission() const { return true; }
 
 	/**
 	 * Move on to next mission item or switch to loiter
@@ -244,11 +315,12 @@ protected:
 	 * @brief Load current mission item
 	 *
 	 * Load current mission item from dataman cache.
+	 * @return true, if the mission item could be loaded, false otherwise
 	 */
-	void loadCurrentMissionItem();
+	bool loadCurrentMissionItem();
 
 	/**
-	 * Set the mission result
+	 * Clear completion, update the current index, and mark the result for publication by Navigator.
 	 */
 	void set_mission_result();
 
@@ -307,16 +379,84 @@ protected:
 	 */
 	bool position_setpoint_equal(const position_setpoint_s *p1, const position_setpoint_s *p2) const;
 
+	/**
+	 * @brief Traversal mode used by this navigation mode when walking position items.
+	 *
+	 * Mission mode follows active DO_JUMP control flow by default. Derived modes such as
+	 * mission-based Return can override this to walk the geometric mission path instead.
+	 * Traversal helpers use this policy unless the caller explicitly overrides it.
+	 */
+	virtual MissionTraversalType traversalType() const
+	{
+		return MissionTraversalType::FollowMissionControlFlow;
+	}
+
+	/**
+	 * @brief Set the Mission Index
+	 *
+	 * @param[in] index Index of the mission item
+	 */
+	void setMissionIndex(int32_t index);
+
+	/**
+	 * @brief Load a single mission item from the dataman cache.
+	 *
+	 * @param[in] index Index of the mission item
+	 * @param[out] mission_item The loaded mission item
+	 * @return true if the item was loaded successfully
+	 */
+	virtual bool loadMissionItemFromCache(int32_t index, mission_item_s &mission_item);
+
+	/**
+	 * @brief Write a mission item to the dataman mission storage.
+	 *
+	 * @param[in] index Index of the mission item
+	 * @param[in] mission_item The item to store
+	 * @return true if the item was written successfully
+	 */
+	virtual bool writeMissionItemToCache(int32_t index, mission_item_s &mission_item);
+
+	/**
+	 * @brief Find the next position mission item.
+	 *
+	 * Walks forward through the mission starting at @p start_index.
+	 *
+	 * @param[in] start_index First index to check
+	 * @param[out] next_index Index of the found position item
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 * @return true if a position item was found
+	 */
+	bool findNextPositionIndex(int32_t start_index, int32_t &next_index,
+				   MissionTraversalType traversal_type);
+
+	/**
+	 * @brief Find the previous position mission item.
+	 *
+	 * Walks backward through the mission starting at @p start_index - 1.
+	 *
+	 * @param[in] start_index Search starts one before this index
+	 * @param[out] previous_index Index of the found position item
+	 * @param[in] traversal_type Whether to follow DO_JUMP mission control flow or ignore DO_JUMP items
+	 * @return true if a position item was found
+	 */
+	bool findPreviousPositionIndex(int32_t start_index, int32_t &previous_index,
+				       MissionTraversalType traversal_type);
+
 	bool _is_current_planned_mission_item_valid{false};	/**< Flag indicating if the currently loaded mission item is valid*/
 	bool _mission_has_been_activated{false};		/**< Flag indicating if the mission has been activated*/
-	bool _initialized_mission_checked{false};		/**< Flag indicating if the initialized mission has been checked by the mission validator*/
+	MissionCheckState _mission_check_state{MissionCheckState::Unchecked};
 	bool _system_disarmed_while_inactive{false};		/**< Flag indicating if the system has been disarmed while mission is inactive*/
 	mission_s _mission;					/**< Currently active mission*/
 	float _mission_init_climb_altitude_amsl{NAN}; 		/**< altitude AMSL the vehicle will climb to when mission starts */
 	int _inactivation_index{-1}; // index of mission item at which the mission was paused. Used to resume survey missions at previous waypoint to not lose images.
+	int _mission_activation_index{-1};					/**< Index of the mission item that will bring the vehicle back to a mission waypoint */
+
+	int32_t _load_mission_index{-1}; /**< Mission inted of loaded mission items in dataman cache*/
+	int32_t _dataman_cache_size_signed; /**< Size of the dataman cache. A negativ value indicates that previous mission items should be loaded, a positiv value the next mission items*/
 
 	DatamanCache _dataman_cache{"mission_dm_cache_miss", 10}; /**< Dataman cache of mission items*/
 	DatamanClient	&_dataman_client = _dataman_cache.client(); /**< Dataman client*/
+	MissionFeasibilityChecker _mission_feasibility_checker{_navigator, _dataman_client};
 
 	uORB::Subscription _mission_sub{ORB_ID(mission)};	/**< mission subscription*/
 	uORB::SubscriptionData<vehicle_land_detected_s> _land_detected_sub{ORB_ID(vehicle_land_detected)};	/**< vehicle land detected subscription */
@@ -324,6 +464,13 @@ protected:
 	uORB::SubscriptionData<vehicle_global_position_s> _global_pos_sub{ORB_ID(vehicle_global_position)};	/**< global position subscription */
 	uORB::Publication<navigator_mission_item_s> _navigator_mission_item_pub{ORB_ID::navigator_mission_item}; /**< Navigator mission item publication*/
 	uORB::Publication<mission_s> _mission_pub{ORB_ID(mission)}; /**< Mission publication*/
+
+	/**
+	 * @brief Update mission subscription
+	 *
+	 */
+	void updateMavlinkMission();
+
 private:
 	/**
 	 * @brief Maximum number of jump mission items iterations
@@ -334,17 +481,12 @@ private:
 	 * @brief Update Dataman cache
 	 *
 	 */
-	void updateDatamanCache();
+	virtual void updateDatamanCache();
 	/**
-	 * @brief Update mission subscription
-	 *
+	 * @brief Load a mission item according to the requested mission traversal type.
 	 */
-	void updateMavlinkMission();
-
-	/**
-	 * Check whether a mission is ready to go
-	 */
-	void check_mission_valid();
+	bool loadTraversalItem(int32_t &mission_index, mission_item_s &mission_item,
+			       MissionTraversalType traversal_type, bool direction_backward);
 
 	/**
 	 * Reset mission
@@ -371,6 +513,9 @@ private:
 	 */
 	void report_do_jump_mission_changed(int index, int do_jumps_remaining);
 
+	/** Mirror an in-place mission item write into the route cache. */
+	void syncMissionRouteCacheItem(int32_t index, const mission_item_s &mission_item);
+
 	/**
 	 * @brief Cache the mission items containing gimbal, camera mode and trigger commands
 	 *
@@ -386,9 +531,14 @@ private:
 	void updateCachedItemsUpToIndex(int end_index);
 
 	/**
-	 * @brief Replay the cached gimbal and camera mode items
+	 * @brief Replay the cached gimbal items
 	 */
-	void replayCachedGimbalCameraItems();
+	void replayCachedGimbalItems();
+
+	/**
+	 * @brief Replay the cached camera mode items
+	 */
+	void replayCachedCameraModeItems();
 
 	/**
 	 * @brief Replay the cached trigger items
@@ -403,25 +553,11 @@ private:
 	void replayCachedSpeedChangeItems();
 
 	/**
-	 * @brief Check if there are cached gimbal or camera mode items to be replayed
-	 *
-	 * @return true if there are cached items
-	 */
-	bool haveCachedGimbalOrCameraItems();
-
-	/**
 	 * @brief Check if the camera was triggering
 	 *
 	 * @return true if there was a camera trigger command in the cached items that didn't disable triggering
 	 */
 	bool cameraWasTriggering();
-
-	/**
-	 * @brief Set the Mission Index
-	 *
-	 * @param[in] index Index of the mission item
-	 */
-	void setMissionIndex(int32_t index);
 
 	/**
 	 * @brief Parameters update
@@ -438,14 +574,12 @@ private:
 	void checkClimbRequired(int32_t mission_item_index);
 
 	/**
-	 * @brief check if relevant data in the new mission have changed.
-	 * @param[in] new_mission new mission received over uorb
-	 * @return true if the relevant mission data has changed, false otherwise
+	 * @brief update current mission altitude after the home position has changed.
 	 */
-	bool checkMissionDataChanged(mission_s new_mission);
 
-	int32_t _load_mission_index{-1}; /**< Mission inted of loaded mission items in dataman cache*/
-	int32_t _dataman_cache_size_signed; /**< Size of the dataman cache. A negativ value indicates that previous mission items should be loaded, a positiv value the next mission items*/
+	void updateMissionAltAfterHomeChanged();
+
+	uint32_t _home_update_counter = 0; /**< Variable to store the previous value for home change detection.*/
 
 	bool _align_heading_necessary{false}; // if true, heading of vehicle needs to be aligned with heading of next waypoint. Used to create new mission items for heading alignment.
 
@@ -455,10 +589,11 @@ private:
 	mission_item_s _last_camera_trigger_item {};
 	mission_item_s _last_speed_change_item {};
 
-	DEFINE_PARAMETERS(
-		(ParamFloat<px4::params::MIS_DIST_1WP>) _param_mis_dist_1wp,
+	DEFINE_PARAMETERS_CUSTOM_PARENT(
+		ModuleParams,
 		(ParamInt<px4::params::MIS_MNT_YAW_CTL>) _param_mis_mnt_yaw_ctl
 	)
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
+	uORB::SubscriptionData<geofence_status_s> _geofence_status_sub{ORB_ID(geofence_status)};
 };

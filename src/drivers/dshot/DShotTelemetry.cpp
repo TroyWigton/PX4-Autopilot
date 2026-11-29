@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *   Copyright (c) 2019 PX4 Development Team. All rights reserved.
+ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -34,6 +34,7 @@
 #include "DShotTelemetry.h"
 
 #include <px4_platform_common/log.h>
+#include <drivers/drv_dshot.h>
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -44,432 +45,364 @@ using namespace time_literals;
 
 #define DSHOT_TELEMETRY_UART_BAUDRATE 115200
 
+// How long an ESC gets to deliver its 10-byte response before we give up on it and poll the next motor.
+// Generous on purpose: an ESC busy commutating can be slow to answer, and abandoning a response that is
+// still on its way costs a full round-robin pass of telemetry rather than a single frame.
+static constexpr hrt_abstime TELEMETRY_RESPONSE_TIMEOUT = 30_ms;
+
+// Telemetry stops while a command response is pending, and the arming check reports an ESC offline once its
+// telemetry is 400 ms old. AM32 sends the 49-byte dump from its main loop as soon as the sixth frame arrives,
+// so a response that has not started within 100 ms is not coming.
+static constexpr hrt_abstime COMMAND_RESPONSE_TIMEOUT = 100_ms;
+
+// A failed read costs a full COMMAND_RESPONSE_TIMEOUT of telemetry, so retries are spaced for all ESCs
+// together and an ESC that keeps failing is dropped until something re-requests it.
+static constexpr hrt_abstime SETTINGS_RETRY_INTERVAL = 2_s;
+static constexpr int SETTINGS_MAX_ATTEMPTS = 3;
+
 DShotTelemetry::~DShotTelemetry()
 {
-	deinit();
-}
+	_uart.close();
 
-int DShotTelemetry::init(const char *uart_device)
-{
-	deinit();
-	_uart_fd = ::open(uart_device, O_RDONLY | O_NOCTTY);
-
-	if (_uart_fd < 0) {
-		PX4_ERR("failed to open serial port: %s err: %d", uart_device, errno);
-		return -errno;
-	}
-
-	_num_timeouts = 0;
-	_num_successful_responses = 0;
-	_current_motor_index_request = -1;
-	return setBaudrate(DSHOT_TELEMETRY_UART_BAUDRATE);
-}
-
-void DShotTelemetry::deinit()
-{
-	if (_uart_fd >= 0) {
-		close(_uart_fd);
-		_uart_fd = -1;
+	// Clean up settings handlers
+	for (int i = 0; i < DSHOT_MAX_MOTORS; i++) {
+		if (_settings_handlers[i]) {
+			delete _settings_handlers[i];
+			_settings_handlers[i] = nullptr;
+		}
 	}
 }
 
-int DShotTelemetry::redirectOutput(OutputBuffer &buffer)
+int DShotTelemetry::init(const char *port, bool swap_rxtx)
 {
-	if (expectingData()) {
-		// Error: cannot override while we already expect data
-		return -EBUSY;
+	if (!_uart.setPort(port)) {
+		PX4_ERR("Error configuring port %s", port);
+		return PX4_ERROR;
 	}
 
-	_current_motor_index_request = buffer.motor_index;
-	_current_request_start = hrt_absolute_time();
-	_redirect_output = &buffer;
-	_redirect_output->buf_pos = 0;
-	return 0;
+	if (!_uart.setBaudrate(DSHOT_TELEMETRY_UART_BAUDRATE)) {
+		PX4_ERR("Error setting baudrate on %s", port);
+		return PX4_ERROR;
+	}
+
+	if (swap_rxtx) {
+		if (!_uart.setSwapRxTxMode()) {
+			PX4_ERR("Error swapping TX/RX");
+			return PX4_ERROR;
+		}
+	}
+
+	if (! _uart.open()) {
+		PX4_ERR("Error opening %s", port);
+		return PX4_ERROR;
+	}
+
+	return PX4_OK;
 }
 
-int DShotTelemetry::update()
+void DShotTelemetry::initSettingsHandlers(ESCType esc_type, uint16_t output_mask)
 {
-	if (_uart_fd < 0) {
+	if (_settings_initialized) {
+		return;
+	}
+
+	_esc_type = esc_type;
+
+	for (uint8_t i = 0; i < DSHOT_MAX_MOTORS; i++) {
+
+		bool output_enabled = (1 << i) & output_mask;
+
+		if (!output_enabled) {
+			continue;
+		}
+
+		ESCSettingsInterface *interface = nullptr;
+
+		switch (esc_type) {
+		case ESCType::AM32:
+			interface = new AM32Settings(i);
+			break;
+
+		case ESCType::Unknown:
+			break;
+
+		default:
+			PX4_WARN("Unsupported ESC type for settings: %d", (int)esc_type);
+			break;
+		}
+
+		if (interface) {
+			_settings_handlers[i] = interface;
+			_settings_request_mask |= 1u << i;
+		}
+	}
+
+	_settings_initialized = true;
+}
+
+void DShotTelemetry::publishSettings()
+{
+	// Each read is published right away, this only repeats the cached dumps for logs started later and lost copies
+	if (hrt_elapsed_time(&_settings_last_publish) < 10_s) {
+		return;
+	}
+
+	_settings_last_publish = hrt_absolute_time();
+
+	for (auto handler : _settings_handlers) {
+		if (handler) {
+			handler->publish_latest();
+		}
+	}
+}
+
+int DShotTelemetry::getSettingsRequest(uint16_t motor_mask)
+{
+	if (hrt_absolute_time() < _settings_retry_after) {
 		return -1;
 	}
 
-	if (_current_motor_index_request == -1) {
-		// nothing in progress, start a request
-		_current_motor_index_request = 0;
-		_current_request_start = 0;
-		_frame_position = 0;
-		return -1;
+	// Rotate through pending reads so an unresponsive ESC cannot starve the others.
+	for (int offset = 0; offset < DSHOT_MAX_MOTORS; ++offset) {
+		const int index = (_next_settings_motor + offset) % DSHOT_MAX_MOTORS;
+
+		if ((motor_mask & _settings_request_mask & (1u << index)) && _settings_handlers[index]) {
+			_next_settings_motor = (index + 1) % DSHOT_MAX_MOTORS;
+			return index;
+		}
 	}
 
-	// read from the uart. This must be non-blocking, so check first if there is data available
-	int bytes_available = 0;
-	int ret = ioctl(_uart_fd, FIONREAD, (unsigned long)&bytes_available);
+	return -1;
+}
 
-	if (ret != 0 || bytes_available <= 0) {
-		// no data available. Check for a timeout
-		const hrt_abstime now = hrt_absolute_time();
+void DShotTelemetry::requestSettings(uint16_t motor_mask)
+{
+	for (int i = 0; i < DSHOT_MAX_MOTORS; i++) {
+		// Only an ESC with a settings handler is ever read, so a request for any other would stay pending
+		if ((motor_mask & (1u << i)) && _settings_handlers[i]) {
+			_settings_request_mask |= 1u << i;
+			_settings_attempts[i] = 0;
+		}
+	}
+}
 
-		if (_current_request_start > 0 && now - _current_request_start > 30_ms) {
-			if (_redirect_output) {
-				// clear and go back to internal buffer
-				_redirect_output = nullptr;
-				_current_motor_index_request = -1;
+void DShotTelemetry::invalidateSettings(uint16_t motor_mask)
+{
+	requestSettings(motor_mask);
+
+	for (int i = 0; i < DSHOT_MAX_MOTORS; i++) {
+		if ((motor_mask & (1 << i)) && _settings_handlers[i]) {
+			_settings_handlers[i]->invalidate();
+		}
+	}
+}
+
+void DShotTelemetry::resetCommandResponse()
+{
+	_command_response_motor_index = -1;
+	_command_response_start = 0;
+	_command_response_position = 0;
+}
+
+void DShotTelemetry::settingsReadFailed()
+{
+	const int motor_index = _command_response_motor_index;
+
+	if (_command_response_command == DSHOT_CMD_ESC_INFO && motor_index >= 0 && motor_index < DSHOT_MAX_MOTORS) {
+		_settings_retry_after = hrt_absolute_time() + SETTINGS_RETRY_INTERVAL;
+
+		if (++_settings_attempts[motor_index] >= SETTINGS_MAX_ATTEMPTS) {
+			PX4_WARN("ESC%d: no settings after %d requests", motor_index + 1, SETTINGS_MAX_ATTEMPTS);
+			_settings_request_mask &= ~(1u << motor_index);
+		}
+	}
+
+	resetCommandResponse();
+}
+
+void DShotTelemetry::parseCommandResponse()
+{
+	if (hrt_elapsed_time(&_command_response_start) > COMMAND_RESPONSE_TIMEOUT) {
+		PX4_DEBUG("Command response timed out: %d bytes received", _command_response_position);
+		settingsReadFailed();
+		return;
+	}
+
+	uint8_t buf[COMMAND_RESPONSE_MAX_SIZE] = {};
+	int bytes = _uart.read(buf, sizeof(buf));
+
+	if (bytes <= 0) {
+		return;
+	}
+
+	// Handle potential overflow, fail out
+	if (_command_response_position + bytes > COMMAND_RESPONSE_MAX_SIZE) {
+		PX4_ERR("command response overflow");
+		settingsReadFailed();
+		return;
+	}
+
+	// Add bytes to buffer
+	memcpy(&_command_response_buffer[_command_response_position], buf, bytes);
+	_command_response_position += bytes;
+
+	switch (_command_response_command) {
+	case DSHOT_CMD_ESC_INFO: {
+			if (_command_response_motor_index < 0 || _command_response_motor_index >= DSHOT_MAX_MOTORS) {
+				resetCommandResponse();
+				return;
+			}
+
+			auto handler = _settings_handlers[_command_response_motor_index];
+
+			if (!handler) {
+				resetCommandResponse();
+				break;
+			}
+
+			if (_command_response_position == handler->getExpectedResponseSize()) {
+				if (handler->decodeInfoResponse(_command_response_buffer, _command_response_position)) {
+					_settings_request_mask &= ~(1u << _command_response_motor_index);
+					_settings_attempts[_command_response_motor_index] = 0;
+					resetCommandResponse();
+
+				} else {
+					settingsReadFailed();
+				}
+			}
+
+			break;
+		}
+
+	default:
+		break;
+	}
+}
+
+TelemetryStatus DShotTelemetry::parseTelemetryPacket(EscData *esc_data)
+{
+	if (telemetryResponseFinished()) {
+		return TelemetryStatus::NotStarted;
+	}
+
+	hrt_abstime elapsed = hrt_elapsed_time(&_telemetry_request_start);
+
+	// At 115200 baud the 10-byte response takes ~868us. Skip polling until data could have arrived.
+	if (elapsed < 800) {
+		return TelemetryStatus::NotReady;
+	}
+
+	uint8_t buf[TELEMETRY_FRAME_SIZE];
+	int bytes = _uart.read(buf, sizeof(buf));
+
+	if (bytes <= 0) {
+		if (elapsed > TELEMETRY_RESPONSE_TIMEOUT) {
+			++_num_timeouts;
+
+			// Mark telemetry request as finished
+			_telemetry_request_start = 0;
+			_frame_position = 0;
+			return TelemetryStatus::Timeout;
+		}
+
+		return TelemetryStatus::NotReady;
+	}
+
+	return decodeTelemetryResponse(buf, bytes, esc_data);
+}
+
+TelemetryStatus DShotTelemetry::decodeTelemetryResponse(uint8_t *buffer, int length, EscData *esc_data)
+{
+	auto status = TelemetryStatus::NotReady;
+
+	for (int i = 0; i < length; i++) {
+		_frame_buffer[_frame_position++] = buffer[i];
+
+		/*
+		 * ESC Telemetry Frame Structure (10 bytes total)
+		 * =============================================
+		 * Byte 0:     Temperature (uint8_t) [deg C]
+		 * Byte 1-2:   Voltage (uint16_t, big-endian) [0.01V]
+		 * Byte 3-4:   Current (uint16_t, big-endian) [0.01A]
+		 * Byte 5-6:   Consumption (uint16_t, big-endian) [mAh]
+		 * Byte 7-8:   eRPM (uint16_t, big-endian) [100ERPM]
+		 * Byte 9:     CRC8 Checksum
+		 */
+
+		if (_frame_position == TELEMETRY_FRAME_SIZE) {
+			uint8_t checksum = crc8(_frame_buffer, TELEMETRY_FRAME_SIZE - 1);
+			uint8_t checksum_data = _frame_buffer[TELEMETRY_FRAME_SIZE - 1];
+
+			if (checksum == checksum_data) {
+
+				uint8_t temperature = _frame_buffer[0];
+				uint16_t voltage = (_frame_buffer[1] << 8) | _frame_buffer[2];
+				uint16_t current = (_frame_buffer[3] << 8) | _frame_buffer[4];
+				// int16_t consumption = (_frame_buffer[5]) << 8 | _frame_buffer[6];
+				uint16_t erpm = (_frame_buffer[7] << 8) | _frame_buffer[8];
+
+				esc_data->timestamp = hrt_absolute_time();
+				esc_data->temperature = (float)temperature;
+				esc_data->voltage = (float)voltage * 0.01f;
+				esc_data->current = (float)current * 0.01f;
+				esc_data->erpm = erpm * 100;
+
+				++_num_successful_responses;
+				status = TelemetryStatus::Ready;
 
 			} else {
-				PX4_DEBUG("ESC telemetry timeout for motor %i (frame pos=%i)", _current_motor_index_request, _frame_position);
-				++_num_timeouts;
+				++_num_checksum_errors;
+				status = TelemetryStatus::ParseError;
 			}
 
-			requestNextMotor();
-			return -2;
-		}
-
-		return -1;
-	}
-
-	const int buf_length = ESC_FRAME_SIZE;
-	uint8_t buf[buf_length];
-
-	int num_read = read(_uart_fd, buf, buf_length);
-	ret = -1;
-
-	for (int i = 0; i < num_read && ret == -1; ++i) {
-		if (_redirect_output) {
-			_redirect_output->buffer[_redirect_output->buf_pos++] = buf[i];
-
-			if (_redirect_output->buf_pos == sizeof(_redirect_output->buffer)) {
-				// buffer full: return & go back to internal buffer
-				_redirect_output = nullptr;
-				ret = _current_motor_index_request;
-				_current_motor_index_request = -1;
-				requestNextMotor();
-			}
-
-		} else {
-			bool successful_decoding;
-
-			if (decodeByte(buf[i], successful_decoding)) {
-				if (successful_decoding) {
-					ret = _current_motor_index_request;
-				}
-
-				requestNextMotor();
-			}
+			// Mark telemetry request as finished
+			_telemetry_request_start = 0;
+			_frame_position = 0;
 		}
 	}
 
-	return ret;
+	return status;
 }
 
-bool DShotTelemetry::decodeByte(uint8_t byte, bool &successful_decoding)
+void DShotTelemetry::setExpectCommandResponse(int motor_index, uint16_t command)
 {
-	_frame_buffer[_frame_position++] = byte;
-	successful_decoding = false;
+	// Earlier commands sent with the tlm bit set leave KISS frames in the RX FIFO.
+	_uart.flush();
+	_command_response_motor_index = motor_index;
+	_command_response_command = command;
+	_command_response_start = hrt_absolute_time();
+	_command_response_position = 0;
+}
 
-	if (_frame_position == ESC_FRAME_SIZE) {
-		PX4_DEBUG("got ESC frame for motor %i", _current_motor_index_request);
-		uint8_t checksum = crc8(_frame_buffer, ESC_FRAME_SIZE - 1);
-		uint8_t checksum_data = _frame_buffer[ESC_FRAME_SIZE - 1];
+bool DShotTelemetry::commandResponseFinished()
+{
+	return _command_response_motor_index < 0;
+}
 
-		if (checksum == checksum_data) {
-			_latest_data.time = hrt_absolute_time();
-			_latest_data.temperature = _frame_buffer[0];
-			_latest_data.voltage = (_frame_buffer[1] << 8) | _frame_buffer[2];
-			_latest_data.current = (_frame_buffer[3] << 8) | _frame_buffer[4];
-			_latest_data.consumption = (_frame_buffer[5]) << 8 | _frame_buffer[6];
-			_latest_data.erpm = (_frame_buffer[7] << 8) | _frame_buffer[8];
-			PX4_DEBUG("Motor %i: temp=%i, V=%i, cur=%i, consumpt=%i, rpm=%i", _current_motor_index_request,
-				  _latest_data.temperature, _latest_data.voltage, _latest_data.current, _latest_data.consumption,
-				  _latest_data.erpm);
-			++_num_successful_responses;
-			successful_decoding = true;
-		}
+bool DShotTelemetry::commandResponseStarted()
+{
+	return _command_response_start > 0;
+}
 
-		return true;
-	}
+void DShotTelemetry::startTelemetryRequest()
+{
+	// Discard whatever is still buffered before asking the next ESC. Responses are matched to a motor by
+	// which request was outstanding, not by anything in the frame, so a late response left in the RX FIFO
+	// would decode cleanly as the next motor's and offset every reading by one ESC from then on.
+	_uart.flush();
+	_frame_position = 0;
+	_telemetry_request_start = hrt_absolute_time();
+}
 
-	return false;
+bool DShotTelemetry::telemetryResponseFinished()
+{
+	return _telemetry_request_start == 0;
 }
 
 void DShotTelemetry::printStatus() const
 {
-	PX4_INFO("Number of successful ESC frames: %i", _num_successful_responses);
-	PX4_INFO("Number of timeouts: %i", _num_timeouts);
+	PX4_INFO("Successful ESC frames: %i", _num_successful_responses);
+	PX4_INFO("Timeouts: %i", _num_timeouts);
+	PX4_INFO("CRC errors: %i", _num_checksum_errors);
+	PX4_INFO("Pending settings mask (motor order): 0x%02x", _settings_request_mask);
 }
-
-uint8_t DShotTelemetry::updateCrc8(uint8_t crc, uint8_t crc_seed)
-{
-	uint8_t crc_u = crc ^ crc_seed;
-
-	for (int i = 0; i < 8; ++i) {
-		crc_u = (crc_u & 0x80) ? 0x7 ^ (crc_u << 1) : (crc_u << 1);
-	}
-
-	return crc_u;
-}
-
-
-uint8_t DShotTelemetry::crc8(const uint8_t *buf, uint8_t len)
-{
-	uint8_t crc = 0;
-
-	for (int i = 0; i < len; ++i) {
-		crc = updateCrc8(buf[i], crc);
-	}
-
-	return crc;
-}
-
-
-void DShotTelemetry::requestNextMotor()
-{
-	_current_motor_index_request = (_current_motor_index_request + 1) % _num_motors;
-	_current_request_start = 0;
-	_frame_position = 0;
-}
-
-int DShotTelemetry::getRequestMotorIndex()
-{
-	if (_current_request_start != 0) {
-		// already in progress, do not send another request
-		return -1;
-	}
-
-	_current_request_start = hrt_absolute_time();
-	return _current_motor_index_request;
-}
-
-void DShotTelemetry::decodeAndPrintEscInfoPacket(const OutputBuffer &buffer)
-{
-	static constexpr int version_position = 12;
-	const uint8_t *data = buffer.buffer;
-
-	if (buffer.buf_pos < version_position) {
-		PX4_ERR("Not enough data received");
-		return;
-	}
-
-	enum class ESCVersionInfo {
-		BLHELI32,
-		KissV1,
-		KissV2,
-	};
-	ESCVersionInfo version;
-	int packet_length;
-
-	if (data[version_position] == 254) {
-		version = ESCVersionInfo::BLHELI32;
-		packet_length = esc_info_size_blheli32;
-
-	} else if (data[version_position] == 255) {
-		version = ESCVersionInfo::KissV2;
-		packet_length = esc_info_size_kiss_v2;
-
-	} else {
-		version = ESCVersionInfo::KissV1;
-		packet_length = esc_info_size_kiss_v1;
-	}
-
-	if (buffer.buf_pos != packet_length) {
-		PX4_ERR("Packet length mismatch (%i != %i)", buffer.buf_pos, packet_length);
-		return;
-	}
-
-	if (DShotTelemetry::crc8(data, packet_length - 1) != data[packet_length - 1]) {
-		PX4_ERR("Checksum mismatch");
-		return;
-	}
-
-	uint8_t esc_firmware_version = 0;
-	uint8_t esc_firmware_subversion = 0;
-	uint8_t esc_type = 0;
-
-	switch (version) {
-	case ESCVersionInfo::KissV1:
-		esc_firmware_version = data[12];
-		esc_firmware_subversion = (data[13] & 0x1f) + 97;
-		esc_type = (data[13] & 0xe0) >> 5;
-		break;
-
-	case ESCVersionInfo::KissV2:
-	case ESCVersionInfo::BLHELI32:
-		esc_firmware_version = data[13];
-		esc_firmware_subversion = data[14];
-		esc_type = data[15];
-		break;
-	}
-
-	const char *esc_type_str = "";
-
-	switch (version) {
-	case ESCVersionInfo::KissV1:
-	case ESCVersionInfo::KissV2:
-		switch (esc_type) {
-		case 1: esc_type_str = "KISS8A";
-			break;
-
-		case 2: esc_type_str = "KISS16A";
-			break;
-
-		case 3: esc_type_str = "KISS24A";
-			break;
-
-		case 5: esc_type_str = "KISS Ultralite";
-			break;
-
-		default: esc_type_str = "KISS (unknown)";
-			break;
-		}
-
-		break;
-
-	case ESCVersionInfo::BLHELI32: {
-			char *esc_type_mutable = (char *)(data + 31);
-			esc_type_mutable[32] = 0;
-			esc_type_str = esc_type_mutable;
-		}
-		break;
-	}
-
-	PX4_INFO("ESC Type: %s", esc_type_str);
-
-	PX4_INFO("MCU Serial Number: %02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x",
-		 data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-		 data[9], data[10], data[11]);
-
-	switch (version) {
-	case ESCVersionInfo::KissV1:
-	case ESCVersionInfo::KissV2:
-		PX4_INFO("Firmware version: %d.%d%c", esc_firmware_version / 100, esc_firmware_version % 100,
-			 (char)esc_firmware_subversion);
-		break;
-
-	case ESCVersionInfo::BLHELI32:
-		PX4_INFO("Firmware version: %d.%d", esc_firmware_version, esc_firmware_subversion);
-		break;
-	}
-
-	if (version == ESCVersionInfo::KissV2 || version == ESCVersionInfo::BLHELI32) {
-		PX4_INFO("Rotation Direction: %s", data[16] ? "reversed" : "normal");
-		PX4_INFO("3D Mode: %s", data[17] ? "on" : "off");
-	}
-
-	if (version == ESCVersionInfo::BLHELI32) {
-		uint8_t setting = data[18];
-
-		switch (setting) {
-		case 0:
-			PX4_INFO("Low voltage Limit: off");
-			break;
-
-		case 255:
-			PX4_INFO("Low voltage Limit: unsupported");
-			break;
-
-		default:
-			PX4_INFO("Low voltage Limit: %d.%01d V", setting / 10, setting % 10);
-			break;
-		}
-
-		setting = data[19];
-
-		switch (setting) {
-		case 0:
-			PX4_INFO("Current Limit: off");
-			break;
-
-		case 255:
-			PX4_INFO("Current Limit: unsupported");
-			break;
-
-		default:
-			PX4_INFO("Current Limit: %d A", setting);
-			break;
-		}
-
-		for (int i = 0; i < 4; ++i) {
-			setting = data[i + 20];
-			PX4_INFO("LED %d: %s", i, setting ? (setting == 255 ? "unsupported" : "on") : "off");
-		}
-	}
-
-
-}
-
-int DShotTelemetry::setBaudrate(unsigned baud)
-{
-	int speed;
-
-	switch (baud) {
-	case 9600:   speed = B9600;   break;
-
-	case 19200:  speed = B19200;  break;
-
-	case 38400:  speed = B38400;  break;
-
-	case 57600:  speed = B57600;  break;
-
-	case 115200: speed = B115200; break;
-
-	case 230400: speed = B230400; break;
-
-	default:
-		return -EINVAL;
-	}
-
-	struct termios uart_config;
-
-	int termios_state;
-
-	/* fill the struct for the new configuration */
-	tcgetattr(_uart_fd, &uart_config);
-
-	//
-	// Input flags - Turn off input processing
-	//
-	// convert break to null byte, no CR to NL translation,
-	// no NL to CR translation, don't mark parity errors or breaks
-	// no input parity check, don't strip high bit off,
-	// no XON/XOFF software flow control
-	//
-	uart_config.c_iflag &= ~(IGNBRK | BRKINT | ICRNL |
-				 INLCR | PARMRK | INPCK | ISTRIP | IXON);
-	//
-	// Output flags - Turn off output processing
-	//
-	// no CR to NL translation, no NL to CR-NL translation,
-	// no NL to CR translation, no column 0 CR suppression,
-	// no Ctrl-D suppression, no fill characters, no case mapping,
-	// no local output processing
-	//
-	// config.c_oflag &= ~(OCRNL | ONLCR | ONLRET |
-	//                     ONOCR | ONOEOT| OFILL | OLCUC | OPOST);
-	uart_config.c_oflag = 0;
-
-	//
-	// No line processing
-	//
-	// echo off, echo newline off, canonical mode off,
-	// extended input processing off, signal chars off
-	//
-	uart_config.c_lflag &= ~(ECHO | ECHONL | ICANON | IEXTEN | ISIG);
-
-	/* no parity, one stop bit, disable flow control */
-	uart_config.c_cflag &= ~(CSTOPB | PARENB | CRTSCTS);
-
-	/* set baud rate */
-	if ((termios_state = cfsetispeed(&uart_config, speed)) < 0) {
-		return -errno;
-	}
-
-	if ((termios_state = cfsetospeed(&uart_config, speed)) < 0) {
-		return -errno;
-	}
-
-	if ((termios_state = tcsetattr(_uart_fd, TCSANOW, &uart_config)) < 0) {
-		return -errno;
-	}
-
-	return 0;
-}
-

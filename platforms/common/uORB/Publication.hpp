@@ -48,29 +48,13 @@
 namespace uORB
 {
 
-template <typename U> class DefaultQueueSize
-{
-private:
-	template <typename T>
-	static constexpr uint8_t get_queue_size(decltype(T::ORB_QUEUE_LENGTH) *)
-	{
-		return T::ORB_QUEUE_LENGTH;
-	}
-
-	template <typename T> static constexpr uint8_t get_queue_size(...)
-	{
-		return 1;
-	}
-
-public:
-	static constexpr unsigned value = get_queue_size<U>(nullptr);
-};
-
 class PublicationBase
 {
 public:
 
 	bool advertised() const { return _handle != nullptr; }
+
+	bool advertise();
 
 	bool unadvertise() { return (Manager::orb_unadvertise(_handle) == PX4_OK); }
 
@@ -80,15 +64,11 @@ protected:
 
 	PublicationBase(ORB_ID id) : _orb_id(id) {}
 
-	~PublicationBase()
-	{
-		if (_handle != nullptr) {
-			// don't automatically unadvertise queued publications (eg vehicle_command)
-			if (Manager::orb_get_queue_size(_handle) == 1) {
-				unadvertise();
-			}
-		}
-	}
+	// Single-instance publishers share the node, so destruction must not unadvertise it.
+	~PublicationBase() = default;
+
+	// type-independent publish; data points to a message of the topic's type
+	bool publish(const void *data);
 
 	orb_advert_t _handle{nullptr};
 	const ORB_ID _orb_id;
@@ -97,7 +77,7 @@ protected:
 /**
  * uORB publication wrapper class
  */
-template<typename T, uint8_t ORB_QSIZE = DefaultQueueSize<T>::value>
+template<typename T>
 class Publication : public PublicationBase
 {
 public:
@@ -110,27 +90,11 @@ public:
 	Publication(ORB_ID id) : PublicationBase(id) {}
 	Publication(const orb_metadata *meta) : PublicationBase(static_cast<ORB_ID>(meta->o_id)) {}
 
-	bool advertise()
-	{
-		if (!advertised()) {
-			_handle = orb_advertise_queue(get_topic(), nullptr, ORB_QSIZE);
-		}
-
-		return advertised();
-	}
-
 	/**
 	 * Publish the struct
 	 * @param data The uORB message struct we are updating.
 	 */
-	bool publish(const T &data)
-	{
-		if (!advertised()) {
-			advertise();
-		}
-
-		return (Manager::orb_publish(get_topic(), _handle, &data) == PX4_OK);
-	}
+	bool publish(const T &data) { return PublicationBase::publish(&data); }
 };
 
 /**

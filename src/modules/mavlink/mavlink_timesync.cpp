@@ -43,7 +43,10 @@
 
 #include <stdlib.h>
 
-MavlinkTimesync::MavlinkTimesync(Mavlink *mavlink) :
+#include <lib/parameters/param.h>
+#include <systemlib/system_time_source.h>
+
+MavlinkTimesync::MavlinkTimesync(Mavlink &mavlink) :
 	_mavlink(mavlink)
 {
 }
@@ -65,8 +68,13 @@ MavlinkTimesync::handle_message(const mavlink_message_t *msg)
 
 				rsync.tc1 = now * 1000ULL;
 				rsync.ts1 = tsync.ts1;
+				rsync.target_component = msg->compid;
 
-				mavlink_msg_timesync_send_struct(_mavlink->get_channel(), &rsync);
+				// Runs on the receiver thread: lock_send() serializes access to the
+				// shared per-channel mavlink_status_t with Mavlink::task_main.
+				_mavlink.lock_send();
+				mavlink_msg_send_struct_target(_mavlink.get_channel(), TIMESYNC, &rsync, msg->sysid);
+				_mavlink.unlock_send();
 
 				return;
 
@@ -86,11 +94,17 @@ MavlinkTimesync::handle_message(const mavlink_message_t *msg)
 			timespec tv = {};
 			px4_clock_gettime(CLOCK_REALTIME, &tv);
 
-			// date -d @1234567890: Sat Feb 14 02:31:30 MSK 2009
-			bool onb_unix_valid = (unsigned long long)tv.tv_sec > PX4_EPOCH_SECS;
-			bool ofb_unix_valid = time.time_unix_usec > PX4_EPOCH_SECS * 1000000ULL;
+			// Set the system time if we are lagging behind by more than a minute
+			time_t seconds_behind = 60;
+			time_t local_time = tv.tv_sec;
+			time_t remote_time = time.time_unix_usec / 1000000;
+			bool update = (remote_time > PX4_EPOCH_SECS) && (remote_time > local_time + seconds_behind);
 
-			if (!onb_unix_valid && ofb_unix_valid) {
+			int32_t sys_time_src = 0;
+			param_get(param_find("SYS_TIME_SRC"), &sys_time_src);
+
+			if (update && (sys_time_src & SYS_TIME_SRC_MAVLINK)) {
+				PX4_INFO("Setting system clock from SYSTEM_TIME sent by %" PRIu32 "/%d", msg->sysid, msg->compid);
 				tv.tv_sec = time.time_unix_usec / 1000000ULL;
 				tv.tv_nsec = (time.time_unix_usec % 1000000ULL) * 1000ULL;
 

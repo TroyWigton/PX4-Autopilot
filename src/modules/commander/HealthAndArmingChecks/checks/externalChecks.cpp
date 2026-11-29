@@ -33,6 +33,10 @@
 
 #include "externalChecks.hpp"
 
+// The reply queue must hold one reply from every registered mode within a single request cycle (https://github.com/PX4/PX4-Autopilot/issues/27271)
+static_assert(arming_check_reply_s::ORB_QUEUE_LENGTH >= ExternalChecks::MAX_NUM_REGISTRATIONS,
+	      "ArmingCheckReply ORB_QUEUE_LENGTH must be >= ExternalChecks::MAX_NUM_REGISTRATIONS");
+
 static void setOrClearRequirementBits(bool requirement_set, int8_t nav_state, int8_t replaces_nav_state, uint32_t &bits)
 {
 	if (requirement_set) {
@@ -49,7 +53,7 @@ static void setOrClearRequirementBits(bool requirement_set, int8_t nav_state, in
 	}
 }
 
-int ExternalChecks::addRegistration(int8_t nav_mode_id, int8_t replaces_nav_state)
+int ExternalChecks::addRegistration(int8_t nav_mode_id, int8_t replaces_nav_state, uint64_t request_id)
 {
 	int free_registration_index = -1;
 
@@ -64,6 +68,8 @@ int ExternalChecks::addRegistration(int8_t nav_mode_id, int8_t replaces_nav_stat
 		_active_registrations_mask |= 1 << free_registration_index;
 		_registrations[free_registration_index].nav_mode_id = nav_mode_id;
 		_registrations[free_registration_index].replaces_nav_state = replaces_nav_state;
+		_registrations[free_registration_index].request_id = request_id;
+		_registrations[free_registration_index].waiting_for_first_response = true;
 		_registrations[free_registration_index].num_no_response = 0;
 		_registrations[free_registration_index].unresponsive = false;
 		_registrations[free_registration_index].total_num_unresponsive = 0;
@@ -71,9 +77,27 @@ int ExternalChecks::addRegistration(int8_t nav_mode_id, int8_t replaces_nav_stat
 		if (!_registrations[free_registration_index].reply) {
 			_registrations[free_registration_index].reply = new arming_check_reply_s();
 		}
+
+		if (_registrations[free_registration_index].reply) {
+			// a reused slot must not carry the reply of the component that had it before
+			*_registrations[free_registration_index].reply = arming_check_reply_s{};
+			_registrations[free_registration_index].reply->registration_id = free_registration_index;
+		}
 	}
 
 	return free_registration_index;
+}
+
+int ExternalChecks::findByRequestId(uint64_t request_id, int8_t &out_nav_mode_id) const
+{
+	for (int i = 0; i < MAX_NUM_REGISTRATIONS; ++i) {
+		if (registrationValid(i) && _registrations[i].request_id == request_id) {
+			out_nav_mode_id = _registrations[i].nav_mode_id;
+			return i;
+		}
+	}
+
+	return -1;
 }
 
 bool ExternalChecks::removeRegistration(int registration_id, int8_t nav_mode_id)
@@ -124,9 +148,9 @@ void ExternalChecks::checkAndReport(const Context &context, Report &reporter)
 
 		arming_check_reply_s &reply = *_registrations[reg_idx].reply;
 
-		int8_t nav_mode_id = _registrations[reply.registration_id].nav_mode_id;
+		int8_t nav_mode_id = _registrations[reg_idx].nav_mode_id;
 
-		if (_registrations[reply.registration_id].unresponsive) {
+		if (_registrations[reg_idx].unresponsive) {
 
 			if (nav_mode_id != -1) {
 				unresponsive_modes = unresponsive_modes | reporter.getModeGroup(nav_mode_id);
@@ -145,7 +169,7 @@ void ExternalChecks::checkAndReport(const Context &context, Report &reporter)
 			} else {
 				modes = reporter.getModeGroup(nav_mode_id);
 
-				int8_t replaces_nav_state = _registrations[reply.registration_id].replaces_nav_state;
+				int8_t replaces_nav_state = _registrations[reg_idx].replaces_nav_state;
 
 				if (replaces_nav_state != -1) {
 					modes = modes | reporter.getModeGroup(replaces_nav_state);
@@ -172,6 +196,8 @@ void ExternalChecks::checkAndReport(const Context &context, Report &reporter)
 							  reporter.failsafeFlags().mode_req_local_position_relaxed);
 				setOrClearRequirementBits(reply.mode_req_global_position, nav_mode_id, replaces_nav_state,
 							  reporter.failsafeFlags().mode_req_global_position);
+				setOrClearRequirementBits(reply.mode_req_global_position_relaxed, nav_mode_id, replaces_nav_state,
+							  reporter.failsafeFlags().mode_req_global_position_relaxed);
 				setOrClearRequirementBits(reply.mode_req_mission, nav_mode_id, replaces_nav_state,
 							  reporter.failsafeFlags().mode_req_mission);
 				setOrClearRequirementBits(reply.mode_req_home_position, nav_mode_id, replaces_nav_state,
@@ -226,10 +252,13 @@ void ExternalChecks::update()
 	int max_num_updates = arming_check_reply_s::ORB_QUEUE_LENGTH;
 
 	while (_arming_check_reply_sub.update(&reply) && --max_num_updates >= 0) {
-		if (reply.registration_id < MAX_NUM_REGISTRATIONS && registrationValid(reply.registration_id)
-		    && _current_request_id == reply.request_id) {
+		const bool valid = reply.registration_id < MAX_NUM_REGISTRATIONS && registrationValid(reply.registration_id);
+		const bool timed_out = now > reply.timestamp + 300_ms;
+
+		if (!timed_out && valid && _current_request_id == reply.request_id) {
 			_reply_received_mask |= 1u << reply.registration_id;
 			_registrations[reply.registration_id].num_no_response = 0;
+			_registrations[reply.registration_id].waiting_for_first_response = false;
 
 			// Prevent toggling between unresponsive & responsive state
 			if (_registrations[reply.registration_id].total_num_unresponsive <= 3) {
@@ -237,6 +266,15 @@ void ExternalChecks::update()
 			}
 
 			if (_registrations[reply.registration_id].reply) {
+				// num_events is a uint8 arriving on an externally writable topic, while events is
+				// a fixed-size array. Clamp it here, next to the registration_id check, so
+				// checkAndReport() cannot iterate past the end of the array.
+				static constexpr uint8_t max_num_events = sizeof(reply.events) / sizeof(reply.events[0]);
+
+				if (reply.num_events > max_num_events) {
+					reply.num_events = max_num_events;
+				}
+
 				*_registrations[reply.registration_id].reply = reply;
 			}
 
@@ -253,7 +291,10 @@ void ExternalChecks::update()
 
 			for (int i = 0; i < MAX_NUM_REGISTRATIONS; ++i) {
 				if ((1u << i) & no_reply) {
-					if (!_registrations[i].unresponsive && ++_registrations[i].num_no_response >= NUM_NO_REPLY_UNTIL_UNRESPONSIVE) {
+					const int max_num_no_reply =
+						_registrations[i].waiting_for_first_response ? NUM_NO_REPLY_UNTIL_UNRESPONSIVE_INIT : NUM_NO_REPLY_UNTIL_UNRESPONSIVE;
+
+					if (!_registrations[i].unresponsive && ++_registrations[i].num_no_response > max_num_no_reply) {
 						// Clear immediately if not a mode
 						if (_registrations[i].nav_mode_id == -1) {
 							removeRegistration(i, -1);
@@ -284,6 +325,15 @@ void ExternalChecks::update()
 		arming_check_request_s request{};
 		request.request_id = ++_current_request_id;
 		request.timestamp = hrt_absolute_time();
+		request.valid_registrations_mask = _active_registrations_mask;
+
+		// Clear unresponsive ones
+		for (int i = 0; i < MAX_NUM_REGISTRATIONS; ++i) {
+			if (_registrations[i].unresponsive) {
+				request.valid_registrations_mask &= ~(1u << i);
+			}
+		}
+
 		_arming_check_request_pub.publish(request);
 	}
 }
@@ -332,4 +382,3 @@ void ExternalChecks::checkNonRegisteredModes(const Context &context, Report &rep
 					    events::Log::Error, "Mode is not registered");
 	}
 }
-

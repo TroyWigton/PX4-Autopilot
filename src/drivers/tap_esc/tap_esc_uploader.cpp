@@ -58,7 +58,7 @@
 #include <termios.h>
 #include <sys/stat.h>
 #include <nuttx/arch.h>
-#include <crc32.h>
+#include <nuttx/crc32.h>
 #include <drivers/drv_hrt.h>
 #include <sys/ioctl.h>
 
@@ -163,7 +163,7 @@ int TAP_ESC_UPLOADER::upload_id(uint8_t esc_id, int32_t fw_size)
 		/******************************************
 		* second: get device bootloader revision
 		 ******************************************/
-		uint32_t bl_rev;
+		uint32_t bl_rev = 0;
 		ret = get_device_info(esc_id, PROTO_GET_DEVICE, PROTO_DEVICE_BL_REV, bl_rev);
 
 		if (ret == OK) {
@@ -390,7 +390,7 @@ int TAP_ESC_UPLOADER::checkcrc(const char *filenames[])
 			return -EIO;
 		}
 
-		uint32_t temp_revision;
+		uint32_t temp_revision = 0;
 
 		/* get device bootloader revision */
 		ret = get_device_info(esc_id, PROTO_GET_DEVICE, PROTO_DEVICE_BL_REV, temp_revision);
@@ -1098,7 +1098,7 @@ int TAP_ESC_UPLOADER::verify_crc(uint8_t esc_id, size_t fw_size_local)
 	uint32_t sum = 0;
 	uint32_t bytes_read = 0;
 	uint32_t crc = 0;
-	uint32_t fw_size_remote;
+	uint32_t fw_size_remote = 0;
 	uint8_t fill_blank = 0xff;
 
 	file_buf = new uint8_t[PROG_MULTI_MAX];
@@ -1183,14 +1183,14 @@ int TAP_ESC_UPLOADER::verify_crc(uint8_t esc_id, size_t fw_size_local)
 	/* check flash crc feedback is ok or fail */
 	if (_uploader_packet.msg_id == PROTO_OK) {
 		if (_uploader_packet.d.feedback_crc_packet.myID != esc_id) {
-			PX4_DEBUG("flash crc check id don't match myID: 0x%02x,esc_id: 0x%02x", _uploader_packet.d.feedback_packet.myID,
+			PX4_DEBUG("flash crc check id don't match myID: 0x%02x,esc_id: 0x%02x", _uploader_packet.d.feedback_crc_packet.myID,
 				  esc_id);
 			return -EIO;
 		}
 
 		if (_uploader_packet.d.feedback_crc_packet.command != PROTO_GET_CRC) {
-			PX4_DEBUG("flash crc check bad command, myID: 0x%02x command: 0x%02x", _uploader_packet.d.feedback_packet.myID,
-				  _uploader_packet.d.feedback_packet.command);
+			PX4_DEBUG("flash crc check bad command, myID: 0x%02x command: 0x%02x", _uploader_packet.d.feedback_crc_packet.myID,
+				  _uploader_packet.d.feedback_crc_packet.command);
 			return -EIO;
 		}
 

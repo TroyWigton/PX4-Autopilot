@@ -92,6 +92,7 @@ enum class QuadchuteReason {
 	TransitionAltitudeLoss,
 	MaximumPitchExceeded,
 	MaximumRollExceeded,
+	PusherFailure,
 };
 
 class VtolAttitudeControl;
@@ -112,9 +113,10 @@ public:
 	bool init();
 
 	/**
-	 * Update vtol state.
+	 * Update vtol state. Runs the mode state machine common to all VTOL types,
+	 * type-specific behaviour is injected through the virtual hooks below.
 	 */
-	virtual void update_vtol_state() = 0;
+	void update_vtol_state();
 
 	/**
 	 * Update transition state.
@@ -182,14 +184,14 @@ public:
 	 *
 	 * @return     true if exeeded
 	 */
-	bool isPitchExceeded();
+	virtual bool isPitchExceeded();
 
 	/**
 	 *  @brief Indicates if the absolute value of the vehicle roll angle exceeds the threshold defined by VT_FW_QC_R
 	 *
 	 * @return     true if exeeded
 	 */
-	bool isRollExceeded();
+	virtual bool isRollExceeded();
 
 	/**
 	 *  @brief Indicates if the front transition duration has exceeded the timeout definded by VT_TRANS_TIMEOUT
@@ -219,29 +221,24 @@ public:
 	float pusher_assist();
 
 	virtual void blendThrottleAfterFrontTransition(float scale) {};
+	virtual void blendPitchAfterFrontTransition(float scale) {};
 
 	mode get_mode() {return _common_vtol_mode;}
 
 	/**
-	 * @return Minimum front transition time scaled for air density (if available) [s]
+	 * @return Minimum front transition time scaled for air density (if available) and vehicle weight [s]
 	*/
 	float getMinimumFrontTransitionTime() const;
 
 	/**
-	 * @return Front transition timeout scaled for air density (if available) [s]
+	 * @return Front transition timeout scaled for air density (if available) and vehicle weight [s]
 	*/
 	float getFrontTransitionTimeout() const;
 
 	/**
-	* @return Minimum open-loop front transition time scaled for air density (if available) [s]
+	* @return Minimum open-loop front transition time scaled for air density (if available) and vehicle weight [s]
 	*/
 	float getOpenLoopFrontTransitionTime() const;
-
-	/**
-	 *
-	 * @return The minimum calibrated airspeed compensated for weight [m/s]
-	 */
-	float getMinimumTransitionAirspeed() const;
 
 	/**
 	 *
@@ -255,14 +252,14 @@ public:
 	 */
 	float getTransitionAirspeed() const;
 
+	/**
+	 *
+	 * @return The target front transition throttle scaled for vehicle weight
+	 */
+	float getFrontTransitionThrottle() const;
+
 	virtual void parameters_update() = 0;
 
-	/**
-	 * @brief Set current time delta
-	 *
-	 * @param dt Current time delta [s]
-	 */
-	void setDt(float dt) {_dt = dt; }
 
 	/**
 	 * @brief Resets the transition timer states.
@@ -287,7 +284,6 @@ protected:
 	struct vehicle_attitude_setpoint_s *_mc_virtual_att_sp;	// virtual mc attitude setpoint
 	struct vehicle_attitude_setpoint_s *_fw_virtual_att_sp;	// virtual fw attitude setpoint
 	struct vehicle_control_mode_s		*_v_control_mode;	//vehicle control mode
-	struct vtol_vehicle_status_s 		*_vtol_vehicle_status;
 	struct vehicle_torque_setpoint_s 		*_vehicle_torque_setpoint_virtual_mc;
 	struct vehicle_torque_setpoint_s 		*_vehicle_torque_setpoint_virtual_fw;
 	struct vehicle_thrust_setpoint_s 		*_vehicle_thrust_setpoint_virtual_mc;
@@ -311,6 +307,7 @@ protected:
 	// motors spinning up or cutting too fast when doing transitions.
 	float _thrust_transition = 0.0f;	// thrust value applied during a front transition (tailsitter & tiltrotor only)
 	float _last_thr_in_fw_mode = 0.0f;
+	float _last_thr_in_mc = 0.f;
 
 	hrt_abstime _trans_finished_ts = 0;
 	hrt_abstime _transition_start_timestamp{0};
@@ -322,17 +319,65 @@ protected:
 	hrt_abstime _last_loop_ts = 0;
 	float _transition_dt = 0;
 
-	float _quadchute_ref_alt{-MAXFLOAT};	// altitude (AMSL) reference to compute quad-chute altitude loss condition
-
-	float _accel_to_pitch_integ = 0;
+	float _quadchute_ref_alt{NAN};	// altitude (AMSL) reference to compute quad-chute altitude loss condition
 
 	bool _quadchute_command_treated{false};
 
-	float update_and_get_backtransition_pitch_sp();
-	bool isFrontTransitionCompleted();
-	virtual bool isFrontTransitionCompletedBase();
+	/**
+	 * @return true if the front transition is complete and the vehicle can switch to fixed-wing mode
+	 */
+	virtual bool isFrontTransitionCompleted() { return isFrontTransitionSpeedOrTimeReached() || can_transition_on_ground(); }
 
-	float _dt{0.0025f}; // time step [s]
+	/**
+	 * @return true if the transition airspeed is reached after the minimum front transition time, or, without
+	 * airspeed, the open-loop front transition time has elapsed
+	 */
+	bool isFrontTransitionSpeedOrTimeReached() const;
+
+	/**
+	 * @return true if the back transition is complete and the vehicle can switch to hover mode
+	 */
+	virtual bool isBackTransitionCompleted() = 0;
+
+	/**
+	 * @return true if the vehicle is below the back transition exit speed (MPC_XY_CRUISE) or the back transition
+	 * has lasted longer than VT_B_TRANS_DUR
+	 */
+	bool isBackTransitionSpeedOrTimeReached() const;
+
+	/**
+	 * Called when fixed-wing is requested while a back transition is in progress.
+	 *
+	 * @return true to switch to fixed-wing mode immediately, false to restart the front transition
+	 */
+	virtual bool canSwitchToFixedWingDuringBackTransition() { return false; }
+
+	/**
+	 * Called when a front or back transition starts, after the transition timer states have been reset.
+	 */
+	virtual void onTransitionStart() {}
+
+	/**
+	 * Called on the switch from front transition to fixed-wing mode.
+	 */
+	virtual void onFrontTransitionCompleted() {}
+
+	/**
+	 * Called when a front transition is aborted into hover because fixed-wing is no longer requested.
+	 */
+	virtual void onFrontTransitionAborted() {}
+
+	/**
+	 * Called on every update while a quad-chute keeps the vehicle in hover, before the mode is set to hover.
+	 * The mode is not hover yet only on the update that switches.
+	 */
+	virtual void onQuadchute() {}
+
+	/**
+	 * Called at the start of every update, in every mode, before the quad-chute state is read.
+	 * A type requests a quad-chute here for a failure that only it can detect.
+	 */
+	virtual void checkTypeSpecificQuadchute() {}
 
 	float _local_position_z_start_of_transition{0.f}; // altitude at start of transition
 
@@ -345,7 +390,7 @@ protected:
 					(ParamInt<px4::params::VT_FW_QC_P>) _param_vt_fw_qc_p,
 					(ParamInt<px4::params::VT_FW_QC_R>) _param_vt_fw_qc_r,
 					(ParamFloat<px4::params::VT_QC_T_ALT_LOSS>) _param_vt_qc_t_alt_loss,
-					(ParamInt<px4::params::VT_FW_QC_HMAX>) _param_quadchute_max_height,
+					(ParamInt<px4::params::VT_FW_QC_HMAX>) _param_vt_fw_qc_hmax,
 					(ParamFloat<px4::params::VT_F_TR_OL_TM>) _param_vt_f_tr_ol_tm,
 					(ParamFloat<px4::params::VT_TRANS_MIN_TM>) _param_vt_trans_min_tm,
 
@@ -354,7 +399,6 @@ protected:
 					(ParamFloat<px4::params::VT_ARSP_TRANS>) _param_vt_arsp_trans,
 					(ParamFloat<px4::params::VT_F_TRANS_THR>) _param_vt_f_trans_thr,
 					(ParamFloat<px4::params::VT_ARSP_BLEND>) _param_vt_arsp_blend,
-					(ParamBool<px4::params::FW_ARSP_MODE>) _param_fw_arsp_mode,
 					(ParamFloat<px4::params::VT_TRANS_TIMEOUT>) _param_vt_trans_timeout,
 					(ParamFloat<px4::params::MPC_XY_CRUISE>) _param_mpc_xy_cruise,
 					(ParamInt<px4::params::VT_FW_DIFTHR_EN>) _param_vt_fw_difthr_en,
@@ -371,23 +415,26 @@ protected:
 					(ParamFloat<px4::params::MPC_LAND_ALT2>) _param_mpc_land_alt2,
 					(ParamFloat<px4::params::VT_LND_PITCH_MIN>) _param_vt_lnd_pitch_min,
 					(ParamFloat<px4::params::WEIGHT_BASE>) _param_weight_base,
-					(ParamFloat<px4::params::WEIGHT_GROSS>) _param_weight_gross,
-					(ParamFloat<px4::params::FW_AIRSPD_MIN>) _param_airspeed_min
+					(ParamFloat<px4::params::WEIGHT_GROSS>) _param_weight_gross
 
 				       )
 
 private:
 	hrt_abstime _throttle_blend_start_ts{0};	// time at which we start blending between transition throttle and fixed wing throttle
 
-	void resetAccelToPitchPitchIntegrator() { _accel_to_pitch_integ = 0.f; }
 	bool shouldBlendThrottleAfterFrontTransition() { return _throttle_blend_start_ts != 0; };
 
 	void stopBlendingThrottleAfterFrontTransition() { _throttle_blend_start_ts = 0; }
 
 	/**
-	 * @return Transition time scale factor for density.
+	 * @return Transition time scale factor for density and vehicle weight.
 	*/
 	float getFrontTransitionTimeFactor() const;
+
+	/**
+	 * @return Gross weight over base weight ratio, constrained to sane limits.
+	*/
+	float getWeightRatio() const;
 
 };
 

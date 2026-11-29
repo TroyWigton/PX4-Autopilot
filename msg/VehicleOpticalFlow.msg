@@ -7,7 +7,7 @@ uint32 device_id               # unique device ID for the sensor that does not c
 
 float32[2] pixel_flow          # (radians) accumulated optical flow in radians where a positive value is produced by a RH rotation about the body axis
 
-float32[3] delta_angle         # (radians) accumulated gyro radians where a positive value is produced by a RH rotation about the body axis. (NAN if unavailable)
+float32[3] delta_angle         # (radians) accumulated gyro radians where a positive value is produced by a RH rotation of the sensor about the body axis. (NAN if unavailable)
 
 float32 distance_m             # (meters) Distance to the center of the flow field (NAN if unavailable)
 
@@ -19,3 +19,5 @@ float32 max_flow_rate          # (radians/s) Magnitude of maximum angular which 
 
 float32 min_ground_distance    # (meters) Minimum distance from ground at which the optical flow sensor operates reliably
 float32 max_ground_distance    # (meters) Maximum distance from ground at which the optical flow sensor operates reliably
+
+float32[3] position_offset     # (meters) Position of the sensor focal point in body FRD frame, relative to the vehicle centre of gravity

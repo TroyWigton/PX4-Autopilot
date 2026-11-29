@@ -41,6 +41,8 @@
 
 #include "FixedwingLandDetector.h"
 
+#include <lib/geo/geo.h>
+
 namespace land_detector
 {
 
@@ -48,7 +50,27 @@ FixedwingLandDetector::FixedwingLandDetector()
 {
 	// Use Trigger time when transitioning from in-air (false) to landed (true) / ground contact (true).
 	_landed_hysteresis.set_hysteresis_time_from(false, _param_lndfw_trig_time.get() * 1_s);
-	_landed_hysteresis.set_hysteresis_time_from(true, FLYING_TRIGGER_TIME_US);
+}
+
+bool FixedwingLandDetector::_get_ground_contact_state()
+{
+	// A vehicle that is still flying after an acceleration jump (e.g. a fast pull-up) keeps its speed. The speed
+	// indicates flight if every available source is high. Without any source it cannot reject an impact.
+	// The airspeed states are from the previous cycle, as they are updated in _get_landed_state().
+	const bool ground_speed_valid = _vehicle_local_position.v_xy_valid
+					&& hrt_elapsed_time(&_vehicle_local_position.timestamp) < 1_s;
+	const float ground_speed = matrix::Vector2f(_vehicle_local_position.vx, _vehicle_local_position.vy).norm();
+	const bool airspeed_valid = !_airspeed_invalid;
+
+	const bool ground_speed_high = ground_speed > _param_lndfw_vel_xy_max.get();
+	const bool airspeed_high = _airspeed_filtered > _param_lndfw_airspd_max.get();
+
+	const bool speed_indicates_flight = (ground_speed_valid || airspeed_valid)
+					    && (ground_speed_high || !ground_speed_valid)
+					    && (airspeed_high || !airspeed_valid);
+
+	return _ground_impact_detector.update(hrt_absolute_time(), _acceleration.norm(),
+					      _armed && !_landed_hysteresis.get_state(), speed_indicates_flight);
 }
 
 bool FixedwingLandDetector::_get_landed_state()
@@ -58,22 +80,51 @@ bool FixedwingLandDetector::_get_landed_state()
 		return true;
 	}
 
+	// Force the landed state to stay landed if we're currently in an early state of the takeoff state machines.
+	// This prevents premature transitions to in-air during the early takeoff phase.
+	if (_landed_hysteresis.get_state()) {
+		launch_detection_status_s launch_detection_status{};
+		_launch_detection_status_sub.copy(&launch_detection_status);
+
+		fixed_wing_runway_control_s fixed_wing_runway_control{};
+		_fixed_wing_runway_control_sub.copy(&fixed_wing_runway_control);
+
+		const bool launch_status_fresh = hrt_elapsed_time(&launch_detection_status.timestamp) < 500_ms;
+		const bool runway_status_fresh = hrt_elapsed_time(&fixed_wing_runway_control.timestamp) < 500_ms;
+
+		// Check if we're in catapult/hand-launch waiting state
+		const bool waiting_for_catapult_launch = launch_status_fresh
+				&& launch_detection_status.launch_detection_state == launch_detection_status_s::STATE_WAITING_FOR_LAUNCH;
+
+		// Check if we're in runway takeoff early phase (throttle ramp or clamped to runway)
+		const bool waiting_for_auto_runway_climbout = runway_status_fresh
+				&& fixed_wing_runway_control.runway_takeoff_state < fixed_wing_runway_control_s::STATE_CLIMBOUT;
+
+		const bool in_auto_takeoff_mode = (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION)
+						  || (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF);
+
+		// Bridge the gap between arming and the takeoff status being published.
+		const bool waiting_for_takeoff_status = in_auto_takeoff_mode
+							&& !launch_status_fresh && !runway_status_fresh
+							&& (_vehicle_status.takeoff_time == 0)
+							&& (hrt_elapsed_time(&_vehicle_status.armed_time) < 1_s);
+
+		if (waiting_for_catapult_launch || waiting_for_auto_runway_climbout || waiting_for_takeoff_status) {
+			return true;
+		}
+	}
+
 	bool landDetected = false;
 
-	launch_detection_status_s launch_detection_status{};
-	_launch_detection_status_sub.copy(&launch_detection_status);
+	if (hrt_elapsed_time(&_vehicle_local_position.timestamp) < 1_s) {
 
-	// force the landed state to stay landed if we're currently in the catapult/hand-launch launch process. Detect that we are in this state
-	// by checking if the last publication of launch_detection_status is less than 0.5s old, and we're not yet in the flying state.
-	if (_landed_hysteresis.get_state() &&  hrt_elapsed_time(&launch_detection_status.timestamp) < 500_ms
-	    && launch_detection_status.launch_detection_state < launch_detection_status_s::STATE_FLYING) {
-		landDetected = true;
+		float val = 0.0f;
 
-	} else if (hrt_elapsed_time(&_vehicle_local_position.timestamp) < 1_s) {
-
-		// Horizontal velocity complimentary filter.
-		float val = 0.97f * _velocity_xy_filtered + 0.03f * sqrtf(_vehicle_local_position.vx * _vehicle_local_position.vx +
-				_vehicle_local_position.vy * _vehicle_local_position.vy);
+		if (_vehicle_local_position.v_xy_valid) {
+			// Horizontal velocity complimentary filter.
+			val = 0.97f * _velocity_xy_filtered + 0.03f * sqrtf(_vehicle_local_position.vx * _vehicle_local_position.vx +
+					_vehicle_local_position.vy * _vehicle_local_position.vy);
+		}
 
 		if (PX4_ISFINITE(val)) {
 			_velocity_xy_filtered = val;
@@ -89,31 +140,57 @@ bool FixedwingLandDetector::_get_landed_state()
 		airspeed_validated_s airspeed_validated{};
 		_airspeed_validated_sub.copy(&airspeed_validated);
 
-		bool airspeed_invalid = false;
+		const bool airspeed_from_sensor = airspeed_validated.airspeed_source == airspeed_validated_s::SOURCE_SENSOR_1
+						  || airspeed_validated.airspeed_source == airspeed_validated_s::SOURCE_SENSOR_2
+						  || airspeed_validated.airspeed_source == airspeed_validated_s::SOURCE_SENSOR_3;
 
-		// set _airspeed_filtered to 0 if airspeed data is invalid
-		if (!PX4_ISFINITE(airspeed_validated.true_airspeed_m_s) || hrt_elapsed_time(&airspeed_validated.timestamp) > 1_s) {
+		// set _airspeed_filtered to 0 if airspeed data is invalid or not from an actual airspeed sensor
+		if (!airspeed_from_sensor || !PX4_ISFINITE(airspeed_validated.true_airspeed_m_s)
+		    || hrt_elapsed_time(&airspeed_validated.timestamp) > 1_s) {
 			_airspeed_filtered = 0.0f;
-			airspeed_invalid = true;
+			_airspeed_invalid = true;
 
 		} else {
+			_airspeed_invalid = false;
 			_airspeed_filtered = 0.95f * _airspeed_filtered + 0.05f * airspeed_validated.true_airspeed_m_s;
 		}
 
-		// A leaking lowpass prevents biases from building up, but
-		// gives a mostly correct response for short impulses.
-		const float acc_hor = matrix::Vector2f(_acceleration).norm();
-		_xy_accel_filtered = _xy_accel_filtered * 0.8f + acc_hor * 0.18f;
+		// rotate the body-frame specific force to the earth frame and add gravity back,
+		// such that a stationary vehicle measures ~0 at any attitude.
+		vehicle_attitude_s vehicle_attitude;
+
+		if (_vehicle_attitude_sub.copy(&vehicle_attitude)) {
+			const matrix::Vector3f accel_earth = matrix::Quatf(vehicle_attitude.q).rotateVector(_acceleration)
+							     + matrix::Vector3f(0.f, 0.f, CONSTANTS_ONE_G);
+			const float acc_hor = matrix::Vector2f(accel_earth.xy()).norm();
+
+			// A leaking lowpass prevents biases from building up, but
+			// gives a mostly correct response for short impulses.
+			_xy_accel_filtered = _xy_accel_filtered * 0.8f + acc_hor * 0.18f;
+		}
+
+		// Check for angular velocity
+		const float rot_vel_hor = _angular_velocity.norm();
+		val = _velocity_rot_filtered * 0.95f + rot_vel_hor * 0.05f;
+
+		if (PX4_ISFINITE(val)) {
+			_velocity_rot_filtered = val;
+		}
 
 		// make groundspeed threshold tighter if airspeed is invalid
-		const float vel_xy_max_threshold = airspeed_invalid ? 0.7f * _param_lndfw_vel_xy_max.get() :
-						   _param_lndfw_vel_xy_max.get();
+		const float vel_xy_max_threshold   = _airspeed_invalid ? 0.7f * _param_lndfw_vel_xy_max.get() :
+						     _param_lndfw_vel_xy_max.get();
+
+		// only use the max rotational threshold if neither airspeed nor groundspeed can be used for landing detection
+		const float max_rotation_threshold = (!_vehicle_local_position.v_xy_valid
+						      && _airspeed_invalid) ? math::radians(_param_lndfw_rot_max.get()) : INFINITY;
 
 		// Crude land detector for fixedwing.
-		landDetected = _airspeed_filtered       < _param_lndfw_airspd.get()
-			       && _velocity_xy_filtered < vel_xy_max_threshold
-			       && _velocity_z_filtered  < _param_lndfw_vel_z_max.get()
-			       && _xy_accel_filtered    < _param_lndfw_xyaccel_max.get();
+		landDetected = _airspeed_filtered         < _param_lndfw_airspd_max.get()
+			       && _velocity_xy_filtered   < vel_xy_max_threshold
+			       && _velocity_z_filtered    < _param_lndfw_vel_z_max.get()
+			       && _xy_accel_filtered      < _param_lndfw_xyacc_max.get()
+			       && _velocity_rot_filtered  < max_rotation_threshold;
 
 	} else {
 		// Control state topic has timed out and we need to assume we're landed.

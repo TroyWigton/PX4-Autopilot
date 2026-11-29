@@ -39,6 +39,8 @@
 #include <nuttx/ioexpander/gpio.h>
 #endif
 
+ModuleBase::Descriptor ADC::desc{task_spawn, custom_command, print_usage};
+
 ADC::ADC(uint32_t base_address, uint32_t channels, bool publish_adc_report) :
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::hp_default),
 	_publish_adc_report(publish_adc_report),
@@ -80,7 +82,7 @@ ADC::~ADC()
 	ScheduleClear();
 
 	if (_samples != nullptr) {
-		delete _samples;
+		delete[] _samples;
 	}
 
 	perf_free(_sample_perf);
@@ -105,6 +107,12 @@ int ADC::init()
 
 void ADC::Run()
 {
+	if (should_exit()) {
+		ScheduleClear();
+		exit_and_cleanup(desc);
+		return;
+	}
+
 	if (_first_run) {
 		open_gpio_devices();
 		_first_run = false;
@@ -204,6 +212,9 @@ void ADC::update_system_power(hrt_abstime now)
 #  if defined(ADC_SCALED_V5_SENSE) && defined(ADC_SCALED_V3V3_SENSORS_SENSE)
 	cnt += ADC_SCALED_V3V3_SENSORS_COUNT;
 #  endif
+# if defined(ADC_SCALED_PAYLOAD_SENSE)
+	cnt++;
+# endif
 
 	for (unsigned i = 0; i < _channel_count; i++) {
 #  if defined(ADC_SCALED_V5_SENSE)
@@ -234,6 +245,16 @@ void ADC::update_system_power(hrt_abstime now)
 		}
 
 #  endif
+# if defined(ADC_SCALED_PAYLOAD_SENSE)
+
+		if (_samples[i].am_channel == ADC_SCALED_PAYLOAD_SENSE) {
+			system_power.voltage_payload_v = _samples[i].am_data * ((ADC_PAYLOAD_V_FULL_SCALE / 3.3f) *
+							 (px4_arch_adc_reference_v() /
+							  px4_arch_adc_dn_fullcount()));
+			cnt--;
+		}
+
+# endif
 
 		if (cnt == 0) {
 			break;
@@ -284,6 +305,9 @@ void ADC::update_system_power(hrt_abstime now)
 #endif
 #ifdef BOARD_GPIO_VDD_5V_CAN1_GPS1_VALID
 	system_power.can1_gps1_5v_valid = read_gpio_value(_5v_can1_gps1_valid_fd);
+#endif
+#ifdef BOARD_GPIO_PAYOLOAD_V_VALID
+	system_power.payload_v_valid = BOARD_GPIO_PAYOLOAD_V_VALID;
 #endif
 
 	system_power.timestamp = hrt_absolute_time();
@@ -346,8 +370,8 @@ int ADC::custom_command(int argc, char *argv[])
 	const char *verb = argv[0];
 
 	if (!strcmp(verb, "test")) {
-		if (is_running()) {
-			return _object.load()->test();
+		if (is_running(desc)) {
+			return get_instance<ADC>(desc)->test();
 		}
 
 		return PX4_ERROR;
@@ -362,8 +386,8 @@ int ADC::task_spawn(int argc, char *argv[])
 	ADC *instance = new ADC(SYSTEM_ADC_BASE, ADC_CHANNELS, publish_adc_report);
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init() == PX4_OK) {
 			return PX4_OK;
@@ -374,8 +398,8 @@ int ADC::task_spawn(int argc, char *argv[])
 	}
 
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
@@ -394,6 +418,7 @@ ADC driver.
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("adc", "driver");
+	PRINT_MODULE_USAGE_SUBCATEGORY("adc");
 	PRINT_MODULE_USAGE_COMMAND("start");
 	PRINT_MODULE_USAGE_COMMAND("test");
 	PRINT_MODULE_USAGE_PARAM_FLAG('n', "Do not publish ADC report, only system power", true);
@@ -404,5 +429,5 @@ ADC driver.
 
 extern "C" __EXPORT int board_adc_main(int argc, char *argv[])
 {
-	return ADC::main(argc, argv);
+	return ModuleBase::main(ADC::desc, argc, argv);
 }

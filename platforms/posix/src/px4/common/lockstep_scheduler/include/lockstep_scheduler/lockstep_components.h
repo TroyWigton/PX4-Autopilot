@@ -69,6 +69,8 @@ public:
 	void wait_for_components();
 
 private:
+	void release_waiter();
+
 	const bool _no_cleanup_on_destroy;
 
 	px4_sem_t _components_sem;
@@ -76,4 +78,3 @@ private:
 	std::atomic_int _components_used_bitset{0};
 	std::atomic_int _components_progress_bitset{0};
 };
-

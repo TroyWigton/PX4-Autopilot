@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 ############################################################################
 #
 #   Copyright (C) 2014-2018 PX4 Development Team. All rights reserved.
@@ -108,7 +108,10 @@ def main():
 
                     if not line.isspace() \
                             and not line.strip().startswith("#"):
-                        pruned_content += line.strip() + "\n"
+                        stripped = re.sub(r'[ \t]+#.*$', '', line.strip())
+                        stripped = re.sub(r' {2,}', ' ', stripped)
+                        if stripped:
+                            pruned_content += stripped + "\n"
             # delete the file if it doesn't contain the architecture
             # write out the pruned content else
             if not board_excluded:

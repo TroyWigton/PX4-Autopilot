@@ -38,6 +38,10 @@ px4_add_module(
 	SRCS
 		SensorGpsSim.cpp
 		SensorGpsSim.hpp
+	MODULE_CONFIG
+		parameters.yaml
 	DEPENDS
+		mathlib
+		failure_injection
 		px4_work_queue
 	)

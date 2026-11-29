@@ -32,7 +32,7 @@
  ****************************************************************************/
 
 /**
- * @file matlab_csv_serial_main.c
+ * @file matlab_csv_serial.c
  *
  * Matlab CSV / ASCII format interface at 921600 baud, 8 data bits,
  * 1 stop bit, no parity
@@ -41,6 +41,8 @@
  */
 
 #include <px4_platform_common/px4_config.h>
+#include <px4_platform_common/tasks.h>
+#include <px4_platform_common/posix.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -48,7 +50,6 @@
 #include <stdbool.h>
 #include <fcntl.h>
 #include <float.h>
-#include <nuttx/sched.h>
 #include <sys/prctl.h>
 #include <drivers/drv_hrt.h>
 #include <termios.h>
@@ -59,6 +60,9 @@
 #include <perf/perf_counter.h>
 #include <systemlib/err.h>
 #include <poll.h>
+
+#include <uORB/topics/sensor_accel.h>
+#include <uORB/topics/sensor_gyro.h>
 
 __EXPORT int matlab_csv_serial_main(int argc, char *argv[]);
 static bool thread_should_exit = false;		/**< Daemon exit flag */
@@ -187,22 +191,22 @@ int matlab_csv_serial_thread_main(int argc, char *argv[])
 	struct sensor_gyro_s gyro1;
 
 	/* subscribe to parameter changes */
-	int accel0_sub = orb_subscribe_multi(ORB_ID(sensor_accel), 0);
-	int accel1_sub = orb_subscribe_multi(ORB_ID(sensor_accel), 1);
-	int gyro0_sub = orb_subscribe_multi(ORB_ID(sensor_gyro), 0);
-	int gyro1_sub = orb_subscribe_multi(ORB_ID(sensor_gyro), 1);
+	orb_sub_t accel0_sub = orb_subscribe_multi(ORB_ID(sensor_accel), 0);
+	orb_sub_t accel1_sub = orb_subscribe_multi(ORB_ID(sensor_accel), 1);
+	orb_sub_t gyro0_sub = orb_subscribe_multi(ORB_ID(sensor_gyro), 0);
+	orb_sub_t gyro1_sub = orb_subscribe_multi(ORB_ID(sensor_gyro), 1);
 
 	thread_running = true;
 
 	while (!thread_should_exit) {
 
 		/*This runs at the rate of the sensors */
-		struct pollfd fds[] = {
+		px4_pollfd_struct_t fds[] = {
 			{ .fd = accel0_sub, .events = POLLIN }
 		};
 
 		/* wait for a sensor update, check for exit condition every 500 ms */
-		int ret = poll(fds, sizeof(fds) / sizeof(fds[0]), 500);
+		int ret = px4_poll(fds, sizeof(fds) / sizeof(fds[0]), 500);
 
 		if (ret < 0) {
 			/* poll error, ignore */
@@ -221,9 +225,9 @@ int matlab_csv_serial_thread_main(int argc, char *argv[])
 				orb_copy(ORB_ID(sensor_gyro), gyro1_sub, &gyro1);
 
 				// write out on accel 0, but collect for all other sensors as they have updates
-				dprintf(serial_fd, "%llu,%d,%d,%d,%d,%d,%d\n", accel0.timestamp, (int)accel0.x_raw, (int)accel0.y_raw,
-					(int)accel0.z_raw,
-					(int)accel1.x_raw, (int)accel1.y_raw, (int)accel1.z_raw);
+				dprintf(serial_fd, "%"PRId64",%d,%d,%d,%d,%d,%d\n", accel0.timestamp, (int)accel0.x, (int)accel0.y,
+					(int)accel0.z,
+					(int)accel1.x, (int)accel1.y, (int)accel1.z);
 			}
 
 		}
@@ -235,5 +239,3 @@ int matlab_csv_serial_thread_main(int argc, char *argv[])
 	fflush(stdout);
 	return 0;
 }
-
-

@@ -31,27 +31,13 @@
 #
 ############################################################################
 
-add_compile_options(${MAX_CUSTOM_OPT_LEVEL})
-
 if (NOT PARAM_DEFAULT_OVERRIDES)
 	set(PARAM_DEFAULT_OVERRIDES "{}")
 endif()
 
-# get full path for each module
-get_property(module_list GLOBAL PROPERTY PX4_MODULE_PATHS)
 get_property(module_config_files GLOBAL PROPERTY PX4_MODULE_CONFIG_FILES)
 
 if(DISABLE_PARAMS_MODULE_SCOPING)
-	# search all directories with .c files (potentially containing parameters)
-	file(GLOB_RECURSE c_files
-		${PX4_SOURCE_DIR}/src/*.c
-		${external_module_paths}
-		)
-	foreach(file_path ${c_files})
-		get_filename_component(dir_path ${file_path} PATH)
-		list(APPEND module_list "${dir_path}")
-	endforeach()
-
 	# search for all module configs as well
 	file(GLOB_RECURSE yaml_files
 		${PX4_SOURCE_DIR}/src/*.yaml
@@ -62,17 +48,22 @@ if(DISABLE_PARAMS_MODULE_SCOPING)
 		# allow those timer configurations to be skipped.
 		if ((${PX4_BOARD_NAME} MATCHES "MODALAI_VOXL2") AND (file_path MATCHES pwm_out))
 			message(STATUS "Skipping pwm file path ${file_path} for VOXL2")
+		# Spacecraft has duplicate parameter names which kills the VOXL 2 build. VOXL 2 does not
+		# support the spacecraft module so we skip adding the parameters.
+		elseif ((${PX4_BOARD_NAME} MATCHES "MODALAI_VOXL2") AND (file_path MATCHES spacecraft))
+			message(STATUS "Skipping spacecraft file path ${file_path} for VOXL2")
 		else()
 			list(APPEND module_config_files "${file_path}")
 		endif()
 	endforeach()
 
 	list(REMOVE_DUPLICATES module_config_files)
-else()
-	list(APPEND module_list ${external_module_paths})
 endif()
 
-list(REMOVE_DUPLICATES module_list)
+# Keep the opt-in identity parameter out of builds that scan all module YAMLs.
+if(NOT CONFIG_BOARD_HAS_RID_EEPROM)
+	list(REMOVE_ITEM module_config_files ${PX4_SOURCE_DIR}/src/lib/open_drone_id/odid_params.yaml)
+endif()
 
 set(generated_params_dir ${PX4_BINARY_DIR}/generated_params)
 set(generated_serial_params_file ${generated_params_dir}/serial_params.c)
@@ -88,17 +79,25 @@ if(CONFIG_BOARD_IO)
 	set(board_with_io_arg --board-with-io)
 endif()
 
+# boards without a timer_config.cpp (SITL and other posix boards) have no PWM output groups
+set(board_timer_config_dep)
+if(EXISTS ${PX4_BOARD_DIR}/src/timer_config.cpp)
+	set(board_timer_config_dep ${PX4_BOARD_DIR}/src/timer_config.cpp)
+endif()
+
 add_custom_command(OUTPUT ${generated_serial_params_file} ${generated_module_params_file}
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${generated_params_dir}
 	COMMAND ${PYTHON_EXECUTABLE} ${PX4_SOURCE_DIR}/Tools/serial/generate_config.py
 		--params-file ${generated_serial_params_file}
 		--serial-ports ${board_serial_ports} ${added_arguments} ${constrained_flash_arg}
 		--config-files ${module_config_files}
+		--board-config ${BOARD_CONFIG}
 		#--verbose
 	COMMAND ${PYTHON_EXECUTABLE} ${PX4_SOURCE_DIR}/Tools/module_config/generate_params.py
 		--params-file ${generated_module_params_file}
 		${added_arguments} ${board_with_io_arg}
 		--timer-config ${PX4_BOARD_DIR}/src/timer_config.cpp
+		--board-config ${BOARD_CONFIG}
 		--config-files ${module_config_files}
 		--board ${PX4_BOARD}
 		#--verbose
@@ -107,48 +106,65 @@ add_custom_command(OUTPUT ${generated_serial_params_file} ${generated_module_par
 		${jinja_templates}
 		${PX4_SOURCE_DIR}/Tools/serial/generate_config.py
 		${PX4_SOURCE_DIR}/Tools/module_config/generate_params.py
+		${PX4_SOURCE_DIR}/Tools/module_config/output_groups_from_timer_config.py
+		${board_timer_config_dep}
+		${PX4_BINARY_DIR}/px4_boardconfig.h
 	COMMENT "Generating serial_params.c"
 )
 
+# readonly params config (used by both px_process_params.py and px_generate_params.py)
+set(READONLY_PARAMS_CONFIG "${PX4_BOARD_DIR}/readonly_params.yaml")
+if(EXISTS ${READONLY_PARAMS_CONFIG})
+	set(READONLY_PARAMS_ARG "--readonly-config" "${READONLY_PARAMS_CONFIG}")
+	set(READONLY_PARAMS_DEPEND "${READONLY_PARAMS_CONFIG}")
+else()
+	set(READONLY_PARAMS_ARG "")
+	set(READONLY_PARAMS_DEPEND "")
+endif()
+
 set(parameters_xml ${PX4_BINARY_DIR}/parameters.xml)
 set(parameters_json ${PX4_BINARY_DIR}/parameters.json)
-file(GLOB_RECURSE param_src_files ${PX4_SOURCE_DIR}/src/*params.c ${PX4_SOURCE_DIR}/src/*parameters.c)
 add_custom_command(OUTPUT ${parameters_xml} ${parameters_json} ${parameters_json}.xz
 	COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/px_process_params.py
-		--src-path ${module_list} ${generated_params_dir}
+		--src-path ${generated_params_dir}
 		--xml ${parameters_xml}
 		--json ${parameters_json}
 		--compress
-		--inject-xml ${CMAKE_CURRENT_SOURCE_DIR}/parameters_injected.xml
 		--overrides ${PARAM_DEFAULT_OVERRIDES}
 		--board ${PX4_BOARD}
+		${READONLY_PARAMS_ARG}
 		#--verbose
+	# Metadata stays at version 1 so QGC will load parameters. Schema floors rose for optional fields.
 	COMMAND ${PYTHON_EXECUTABLE} ${PX4_SOURCE_DIR}/Tools/validate_json.py
-		--schema-file ${PX4_SOURCE_DIR}/src/modules/mavlink/mavlink/component_information/parameter.schema.json
+		--schema-file ${PX4_SOURCE_DIR}/src/modules/mavlink/mavlink/component_metadata/parameter.schema.json
+		--version-minimum 1
 		${parameters_json}
 		--skip-if-no-schema # mavlink submodule might not exist for current target if built in CI
 		#--verbose
 	DEPENDS
-		${param_src_files}
 		${generated_serial_params_file}
 		${generated_module_params_file}
-		parameters_injected.xml
+		${READONLY_PARAMS_DEPEND}
 		px4params/srcparser.py
 		px4params/srcscanner.py
 		px4params/jsonout.py
 		px4params/xmlout.py
+		px4params/readonly_config.py
 		px_process_params.py
-		parameters_injected.xml
+		${PX4_SOURCE_DIR}/Tools/validate_json.py
 	COMMENT "Generating parameters.xml"
 )
 add_custom_target(parameters_xml DEPENDS ${parameters_xml})
 
 # generate px4_parameters.hpp
+
 add_custom_command(OUTPUT px4_parameters.hpp
 	COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/px_generate_params.py
 		--xml ${parameters_xml} --dest ${CMAKE_CURRENT_BINARY_DIR}
+		${READONLY_PARAMS_ARG}
 	DEPENDS
 		${PX4_BINARY_DIR}/parameters.xml
+		${READONLY_PARAMS_DEPEND}
 		px_generate_params.py
 		templates/px4_parameters.hpp.jinja
 	)
@@ -156,7 +172,23 @@ add_custom_target(parameters_header DEPENDS px4_parameters.hpp)
 
 set(SRCS)
 
-list(APPEND SRCS parameters.cpp atomic_transaction.cpp autosave.cpp)
+list(APPEND SRCS
+	parameters.cpp
+	atomic_transaction.cpp
+	autosave.cpp
+)
+
+if(CONFIG_PARAM_PRIMARY)
+list(APPEND SRCS
+	parameters_primary.cpp
+)
+endif()
+
+if(CONFIG_PARAM_REMOTE)
+list(APPEND SRCS
+	parameters_remote.cpp
+)
+endif()
 
 if(BUILD_TESTING)
 	list(APPEND SRCS param_translation_unit_tests.cpp)
@@ -195,6 +227,12 @@ if(NOT "${PX4_BOARD}" MATCHES "px4_io")
 else()
 	add_library(parameters STATIC EXCLUDE_FROM_ALL ${PX4_SOURCE_DIR}/platforms/common/empty.c)
 endif()
+if(NOT CONFIG_BUILD_FLAT)
+target_compile_options(parameters PRIVATE
+-fno-use-cxa-atexit
+-fno-threadsafe-statics
+)
+endif()
 add_dependencies(parameters prebuild_targets)
 
 if(${PX4_PLATFORM} STREQUAL "nuttx")
@@ -206,3 +244,4 @@ if(${PX4_PLATFORM} STREQUAL "posix" OR ${PX4_PLATFORM} STREQUAL "ros2")
 endif()
 
 px4_add_functional_gtest(SRC ParameterTest.cpp LINKLIBS parameters)
+px4_add_functional_gtest(SRC DynamicSparseLayerTest.cpp LINKLIBS parameters)

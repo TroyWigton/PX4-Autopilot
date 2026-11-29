@@ -33,14 +33,28 @@
 
 #pragma once
 
+#include <stdint.h>
+
+#define MSP_FRAME_START_SIZE 5
+#define MSP_CRC_SIZE 1
+
 class MspV1
 {
 public:
 	MspV1(int fd);
 	int GetMessageSize(int message_type);
 	bool Send(const uint8_t message_id, const void *payload);
+	bool Send(const uint8_t message_id, const void *payload, uint32_t payload_size);
+	/**
+	 * Read one MSP frame into `payload`.
+	 * @param payload_capacity size of `payload` in bytes; a frame that advertises more
+	 *        payload than fits is rejected rather than truncated.
+	 * @return payload size on success, negative errno otherwise
+	 */
+	int Receive(uint8_t *payload, uint8_t *message_id, size_t payload_capacity);
 
 private:
 	int _fd{-1};
+	uint8_t header[MSP_FRAME_START_SIZE + MSP_CRC_SIZE];
+	bool has_header{false};
 };
-

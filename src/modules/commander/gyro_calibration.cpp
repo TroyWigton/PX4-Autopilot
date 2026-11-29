@@ -77,7 +77,6 @@ struct gyro_worker_data_t {
 
 static calibrate_return gyro_calibration_worker(gyro_worker_data_t &worker_data)
 {
-	const hrt_abstime calibration_started = hrt_absolute_time();
 	unsigned calibration_counter[MAX_GYROS] {};
 	static constexpr unsigned CALIBRATION_COUNT = 250;
 	unsigned poll_errcount = 0;
@@ -93,9 +92,13 @@ static calibrate_return gyro_calibration_worker(gyro_worker_data_t &worker_data)
 	unsigned slow_count = 0;
 
 	while (slow_count < CALIBRATION_COUNT) {
-		if (calibrate_cancel_check(worker_data.mavlink_log_pub, calibration_started)) {
+		if (calibrate_cancel_check(worker_data.mavlink_log_pub)) {
 			return calibrate_return_cancelled;
 		}
+
+		// Yield CPU — updatedBlocking() returns immediately when data is
+		// already available, so with high-rate sensors the loop never blocks.
+		px4_usleep(1000);
 
 		if (gyro_sub[0].updatedBlocking(100000)) {
 			unsigned update_count = CALIBRATION_COUNT;
@@ -190,7 +193,7 @@ int do_gyro_calibration(orb_advert_t *mavlink_log_pub)
 		uORB::SubscriptionData<sensor_gyro_s> gyro_sub{ORB_ID(sensor_gyro), cur_gyro};
 
 		if (gyro_sub.advertised() && (gyro_sub.get().device_id != 0) && (gyro_sub.get().timestamp > 0)) {
-			worker_data.calibrations[cur_gyro].set_device_id(gyro_sub.get().device_id);
+			worker_data.calibrations[cur_gyro].set_device_id(gyro_sub.get().device_id, gyro_sub.get().is_external);
 		}
 	}
 
@@ -203,9 +206,8 @@ int do_gyro_calibration(orb_advert_t *mavlink_log_pub)
 		calibrate_return cal_return = gyro_calibration_worker(worker_data);
 
 		if (cal_return == calibrate_return_cancelled) {
-			// Cancel message already sent, we are done here
-			res = PX4_ERROR;
-			break;
+			// already reported
+			return PX4_ERROR;
 
 		} else if (cal_return == calibrate_return_error) {
 			res = PX4_ERROR;
@@ -253,7 +255,7 @@ int do_gyro_calibration(orb_advert_t *mavlink_log_pub)
 
 		for (unsigned uorb_index = 0; uorb_index < MAX_GYROS; uorb_index++) {
 
-			auto &calibration = worker_data.calibrations[uorb_index];
+			calibration::Gyroscope &calibration = worker_data.calibrations[uorb_index];
 
 			if (calibration.device_id() != 0) {
 				calibration.set_offset(worker_data.offset[uorb_index]);

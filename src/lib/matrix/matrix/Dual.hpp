@@ -15,17 +15,15 @@
 
 #include <cmath>
 
-#include "math.hpp"
+#include "Scalar.hpp"
+#include "Vector.hpp"
 
 namespace matrix
 {
 
-template <typename Type, size_t M>
-class Vector;
-
 template <typename Scalar, size_t N>
 struct Dual {
-	static constexpr size_t WIDTH = N;
+	enum : size_t { WIDTH = N };
 
 	Scalar value {};
 	Vector<Scalar, N> derivative;
@@ -377,4 +375,3 @@ OStream &operator<<(OStream &os, const matrix::Dual<Type, N> &dual)
 }
 
 }
-

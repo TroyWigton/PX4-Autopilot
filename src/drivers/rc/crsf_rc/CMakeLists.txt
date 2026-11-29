@@ -46,6 +46,20 @@ px4_add_module(
 
 	MODULE_CONFIG
 		module.yaml
-	DEPENDS
-		rc
+	)
+
+px4_add_unit_gtest(
+	SRC CrsfParserContractTest.cpp
+	EXTRA_SRCS
+		CrsfParser.cpp
+		QueueBuffer.cpp
+		Crc8.cpp
+	)
+
+px4_add_unit_gtest(
+	SRC CrsfParserTest.cpp
+	EXTRA_SRCS
+		CrsfParser.cpp
+		QueueBuffer.cpp
+		Crc8.cpp
 	)

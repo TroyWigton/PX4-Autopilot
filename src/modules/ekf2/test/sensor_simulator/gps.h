@@ -40,6 +40,8 @@
 
 #include "sensor.h"
 
+#include <lib/gnss/gnss_checks.hpp>
+
 namespace sensor_simulator
 {
 namespace sensor
@@ -51,27 +53,35 @@ public:
 	Gps(std::shared_ptr<Ekf> ekf);
 	~Gps();
 
-	void setData(const gpsMessage &gps);
+	// Sets both the health time of the checks (GNSS_REQ_TIME) and the EKF's heading reset wait (EKF2_GPS_YAW_RST)
+	void setMinRequiredGnssHealthTime(uint64_t time_us);
+	void setCheckMask(int32_t check_mask);
+	void setData(const gnssSample &gps);
 	void stepHeightByMeters(const float hgt_change);
 	void stepHorizontalPositionByMeters(const Vector2f hpos_change);
 	void setPositionRateNED(const Vector3f &rate);
-	void setAltitude(const int32_t alt);
-	void setLatitude(const int32_t lat);
-	void setLongitude(const int32_t lon);
+	void setAltitude(const float alt);
+	void setLatitude(const double lat);
+	void setLongitude(const double lon);
 	void setVelocity(const Vector3f &vel);
-	void setYaw(const float yaw);
-	void setYawOffset(const float yaw);
 	void setFixType(const int fix_type);
 	void setNumberOfSatellites(const int num_satellites);
 	void setPdop(const float pdop);
 
-	gpsMessage getDefaultGpsData();
+	gnssSample getDefaultGpsData();
+	const gnssSample &getData() const { return _gps_data; }
 
 private:
 	void send(uint64_t time) override;
 
-	gpsMessage _gps_data{};
+	static constexpr uint64_t kGpsDelayUs{110000};
+
+	gnssSample _gps_data{};
 	Vector3f _gps_pos_rate{};
+
+	// The sensors module's checks, which set usable on every sample
+	GnssChecks _checks{};
+	GnssChecks::Params _check_params{};
 };
 
 } // namespace sensor

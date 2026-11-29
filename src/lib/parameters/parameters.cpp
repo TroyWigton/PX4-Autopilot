@@ -47,9 +47,14 @@
 #include <parameters/px4_parameters.hpp>
 #include <lib/tinybson/tinybson.h>
 
+#if defined(__PX4_NUTTX)
+#include <nuttx/crc32.h>
+#else
 #include <crc32.h>
+#endif
 #include <float.h>
 #include <math.h>
+#include <sys/stat.h>
 
 #include <containers/Bitset.hpp>
 #include <drivers/drv_hrt.h>
@@ -87,7 +92,6 @@ using namespace time_literals;
 #include "flashparams/flashparams.h"
 #else
 inline static int flash_param_save(param_filter_func filter) { return -1; }
-inline static int flash_param_load() { return -1; }
 inline static int flash_param_import() { return -1; }
 #endif
 
@@ -100,13 +104,21 @@ static ParamAutosave *autosave_instance {nullptr};
 static px4::AtomicBitset<param_info_count> params_active;  // params found
 static px4::AtomicBitset<param_info_count> params_unsaved;
 
+// Params the save in progress is writing. They are moved out of params_unsaved
+// before their values are read, so a param_set that lands while the save runs
+// marks its param again and reaches the next save. Flash-param saves write only
+// unsaved params, so nothing else would ever write that change.
+static px4::AtomicBitset<param_info_count> params_saving;
+
 static ConstLayer firmware_defaults;
 static DynamicSparseLayer runtime_defaults{&firmware_defaults};
 DynamicSparseLayer user_config{&runtime_defaults};
 
 /** parameter update topic handle */
+#if not defined(CONFIG_PARAM_REMOTE)
 static orb_advert_t param_topic = nullptr;
 static unsigned int param_instance = 0;
+#endif
 
 static perf_counter_t param_export_perf;
 static perf_counter_t param_find_perf;
@@ -116,9 +128,22 @@ static perf_counter_t param_set_perf;
 static pthread_mutex_t file_mutex  =
 	PTHREAD_MUTEX_INITIALIZER; ///< this protects against concurrent param saves (file or flash access).
 
+// Support for remote parameter node
+#if defined(CONFIG_PARAM_PRIMARY)
+# include "parameters_primary.h"
+#endif // CONFIG_PARAM_PRIMARY
+#if defined(CONFIG_PARAM_REMOTE)
+# include "parameters_remote.h"
+#endif // CONFIG_PARAM_REMOTE
+
 void
 param_init()
 {
+#ifdef __PX4_POSIX
+	// Set up the recursive param mutex before any thread can access parameters.
+	AtomicTransaction::initialize();
+#endif
+
 	param_export_perf = perf_alloc(PC_ELAPSED, "param: export");
 	param_find_perf = perf_alloc(PC_COUNT, "param: find");
 	param_get_perf = perf_alloc(PC_COUNT, "param: get");
@@ -128,14 +153,27 @@ param_init()
 	px4_register_boardct_ioctl(_PARAMIOCBASE, param_ioctl);
 #endif
 
+#if defined(CONFIG_PARAM_PRIMARY)
+	param_primary_init();
+#endif // CONFIG_PARAM_PRIMARY
+
+#if defined(CONFIG_PARAM_REMOTE)
+	param_remote_init();
+#endif // CONFIG_PARAM_REMOTE
+
+#if not defined(CONFIG_PARAM_REMOTE)
 	autosave_instance = new ParamAutosave();
+#endif
 }
 
 
 void
 param_notify_changes()
 {
-	parameter_update_s pup{};
+// Don't send if this is a remote node. Only the primary
+// sends out update notices
+#if not defined(CONFIG_PARAM_REMOTE)
+	parameter_update_s pup {};
 	pup.instance = param_instance++;
 	pup.get_count = perf_event_count(param_get_perf);
 	pup.set_count = perf_event_count(param_set_perf);
@@ -152,6 +190,8 @@ param_notify_changes()
 	} else {
 		orb_publish(ORB_ID(parameter_update), param_topic, &pup);
 	}
+
+#endif
 }
 
 static param_t param_find_internal(const char *name, bool notification)
@@ -255,7 +295,7 @@ int param_get_used_index(param_t param)
 bool
 param_value_unsaved(param_t param)
 {
-	return handle_in_range(param) ? params_unsaved[param] : false;
+	return handle_in_range(param) ? (params_unsaved[param] || params_saving[param]) : false;
 }
 
 int
@@ -280,11 +320,11 @@ param_get(param_t param, void *val)
 
 		switch (param_type(param)) {
 		case PARAM_TYPE_INT32:
-			*(int32_t *)val = retrieve_value.i;
+			memcpy(val, &retrieve_value.i, sizeof(retrieve_value.i));
 			return PX4_OK;
 
 		case PARAM_TYPE_FLOAT:
-			*(float *)val = retrieve_value.f;
+			memcpy(val, &retrieve_value.f, sizeof(retrieve_value.f));
 			return PX4_OK;
 		}
 	}
@@ -302,13 +342,17 @@ param_get_default_value_internal(param_t param, void *default_val)
 
 	if (default_val) {
 		switch (param_type(param)) {
-		case PARAM_TYPE_INT32:
-			*(int32_t *) default_val = runtime_defaults.get(param).i;
-			return PX4_OK;
+		case PARAM_TYPE_INT32: {
+				int32_t val = runtime_defaults.get(param).i;
+				memcpy(default_val, &val, sizeof(val));
+				return PX4_OK;
+			}
 
-		case PARAM_TYPE_FLOAT:
-			*(float *) default_val = runtime_defaults.get(param).f;
-			return PX4_OK;
+		case PARAM_TYPE_FLOAT: {
+				float val = runtime_defaults.get(param).f;
+				memcpy(default_val, &val, sizeof(val));
+				return PX4_OK;
+			}
 		}
 	}
 
@@ -347,7 +391,7 @@ bool param_value_is_default(param_t param)
 			}
 
 		case PARAM_TYPE_FLOAT: {
-				return user_config_value.f - runtime_default_value.f < FLT_EPSILON;
+				return fabsf(user_config_value.f - runtime_default_value.f) < FLT_EPSILON;
 			}
 		}
 	}
@@ -372,7 +416,8 @@ param_control_autosave(bool enable)
 }
 
 static int
-param_set_internal(param_t param, const void *val, bool mark_saved, bool notify_changes)
+param_set_internal(param_t param, const void *val, bool mark_saved, bool notify_changes, bool update_remote = true,
+		   bool autosave = true)
 {
 	if (!handle_in_range(param)) {
 		PX4_ERR("set invalid param %d", param);
@@ -381,6 +426,11 @@ param_set_internal(param_t param, const void *val, bool mark_saved, bool notify_
 
 	if (val == nullptr) {
 		PX4_ERR("set invalid value");
+		return PX4_ERROR;
+	}
+
+	if (param_is_readonly(param)) {
+		PX4_WARN("param %s is read-only", param_name(param));
 		return PX4_ERROR;
 	}
 
@@ -393,13 +443,13 @@ param_set_internal(param_t param, const void *val, bool mark_saved, bool notify_
 
 	switch (param_type(param)) {
 	case PARAM_TYPE_INT32:
-		param_changed = user_config_value.i != *(int32_t *)val;
-		new_value.i = *(int32_t *)val;
+		memcpy(&new_value.i, val, sizeof(new_value.i));
+		param_changed = user_config_value.i != new_value.i;
 		break;
 
 	case PARAM_TYPE_FLOAT:
-		param_changed = fabsf(user_config_value.f - * (float *) val) > FLT_EPSILON;
-		new_value.f = *(float *) val;
+		memcpy(&new_value.f, val, sizeof(new_value.f));
+		param_changed = fabsf(user_config_value.f - new_value.f) > FLT_EPSILON;
 		break;
 
 	default: {
@@ -409,7 +459,10 @@ param_set_internal(param_t param, const void *val, bool mark_saved, bool notify_
 	}
 
 	if (user_config.store(param, new_value)) {
-		params_unsaved.set(param, !mark_saved);
+		if (param_changed) {
+			params_unsaved.set(param, !mark_saved);
+		}
+
 		result = PX4_OK;
 
 	} else {
@@ -417,9 +470,27 @@ param_set_internal(param_t param, const void *val, bool mark_saved, bool notify_
 		result = PX4_ERROR;
 	}
 
-	if ((result == PX4_OK) && param_changed && !mark_saved) { // this is false when importing parameters
+	if ((result == PX4_OK) && param_changed && !mark_saved && autosave) { // this is false when importing parameters
 		param_autosave();
 	}
+
+	// If this is the parameter server, make sure that the remote is updated
+#if defined(CONFIG_PARAM_PRIMARY)
+
+	if (param_changed && update_remote) {
+		param_primary_set_value(param, val);
+	}
+
+#endif
+
+	// If this is the parameter remote, make sure that the primary is updated
+#if defined(CONFIG_PARAM_REMOTE)
+
+	if (param_changed && update_remote) {
+		param_remote_set_value(param, val);
+	}
+
+#endif
 
 	perf_end(param_set_perf);
 
@@ -456,6 +527,11 @@ int param_set_no_notification(param_t param, const void *val)
 	return param_set_internal(param, val, false, false);
 }
 
+int param_set_no_remote_update(param_t param, const void *val, bool notify)
+{
+	return param_set_internal(param, val, false, notify, false);
+}
+
 bool param_used(param_t param)
 {
 	if (handle_in_range(param)) {
@@ -468,6 +544,14 @@ bool param_used(param_t param)
 void param_set_used(param_t param)
 {
 	if (handle_in_range(param)) {
+#if defined(CONFIG_PARAM_REMOTE)
+
+		if (!param_used(param)) {
+			param_remote_set_used(param);
+		}
+
+#endif
+
 		params_active.set(param, true);
 	}
 }
@@ -484,6 +568,11 @@ int param_set_default_value(param_t param, const void *val)
 		return PX4_ERROR;
 	}
 
+	if (param_is_readonly(param)) {
+		PX4_WARN("param %s is read-only", param_name(param));
+		return PX4_ERROR;
+	}
+
 	int result = PX4_ERROR;
 
 
@@ -492,13 +581,19 @@ int param_set_default_value(param_t param, const void *val)
 	const param_value_u firmware_default_value = firmware_defaults.get(param);
 
 	switch (param_type(param)) {
-	case PARAM_TYPE_INT32:
-		setting_to_static_default = (firmware_default_value.i == *(int32_t *)val);
-		break;
+	case PARAM_TYPE_INT32: {
+			int32_t new_value;
+			memcpy(&new_value, val, sizeof(new_value));
+			setting_to_static_default = firmware_default_value.i == new_value;
+			break;
+		}
 
-	case PARAM_TYPE_FLOAT:
-		setting_to_static_default = (fabsf(firmware_default_value.f - * (float *)val) <= FLT_EPSILON);
-		break;
+	case PARAM_TYPE_FLOAT: {
+			float new_value;
+			memcpy(&new_value, val, sizeof(new_value));
+			setting_to_static_default = fabsf(firmware_default_value.f - new_value) <= FLT_EPSILON;
+			break;
+		}
 	}
 
 	if (setting_to_static_default) {
@@ -511,12 +606,12 @@ int param_set_default_value(param_t param, const void *val)
 
 		switch (param_type(param)) {
 		case PARAM_TYPE_INT32: {
-				new_value.i = *(int32_t *) val;
+				memcpy(&new_value.i, val, sizeof(new_value.i));
 				break;
 			}
 
 		case PARAM_TYPE_FLOAT: {
-				new_value.f = *(float *) val;
+				memcpy(&new_value.f, val, sizeof(new_value.f));
 				break;
 			}
 
@@ -544,10 +639,26 @@ int param_set_default_value(param_t param, const void *val)
 
 static int param_reset_internal(param_t param, bool notify = true, bool autosave = true)
 {
+#if defined(CONFIG_PARAM_REMOTE)
+	// Remote doesn't support reset
+	return false;
+#endif
+
+	if (param_is_readonly(param)) {
+		return 0;  // silently skip — param_reset_all loops over all params
+	}
+
 	bool param_found = user_config.contains(param);
 
 	if (handle_in_range(param)) {
 		user_config.reset(param);
+	}
+
+	if (param_found) {
+		/* Persist the reset. Flash-param saves append only unsaved params,
+		 * so a reset has to show up as a tombstone or replay keeps the
+		 * previous override. */
+		params_unsaved.set(param, true);
 	}
 
 	if (autosave) {
@@ -558,6 +669,10 @@ static int param_reset_internal(param_t param, bool notify = true, bool autosave
 		param_notify_changes();
 	}
 
+#if defined(CONFIG_PARAM_PRIMARY)
+	param_primary_reset(param);
+#endif
+
 	return param_found;
 }
 
@@ -567,6 +682,11 @@ int param_reset_no_notification(param_t param) { return param_reset_internal(par
 static void
 param_reset_all_internal(bool auto_save)
 {
+#if defined(CONFIG_PARAM_REMOTE)
+	// Remote doesn't support reset
+	return;
+#endif
+
 	for (param_t param = 0; handle_in_range(param); param++) {
 		param_reset_internal(param, false, false);
 	}
@@ -574,6 +694,10 @@ param_reset_all_internal(bool auto_save)
 	if (auto_save) {
 		param_autosave();
 	}
+
+#if defined(CONFIG_PARAM_PRIMARY)
+	param_primary_reset_all();
+#endif
 
 	param_notify_changes();
 }
@@ -637,7 +761,7 @@ param_reset_specific(const char *resets[], int num_resets)
 int
 param_set_default_file(const char *filename)
 {
-	if ((param_backup_file && strcmp(filename, param_backup_file) == 0)) {
+	if (filename && param_backup_file && strcmp(filename, param_backup_file) == 0) {
 		PX4_ERR("default file can't be the same as the backup file %s", filename);
 		return PX4_ERROR;
 	}
@@ -669,7 +793,7 @@ const char *param_get_default_file()
 
 int param_set_backup_file(const char *filename)
 {
-	if (param_default_file && strcmp(filename, param_default_file) == 0) {
+	if (filename && param_default_file && strcmp(filename, param_default_file) == 0) {
 		PX4_ERR("backup file can't be the same as the default file %s", filename);
 		return PX4_ERROR;
 	}
@@ -722,6 +846,13 @@ int param_save_default(bool blocking)
 	int res = PX4_ERROR;
 	const char *filename = param_get_default_file();
 
+	for (param_t param = 0; handle_in_range(param); param++) {
+		if (params_unsaved[param]) {
+			params_saving.set(param, true);
+			params_unsaved.set(param, false);
+		}
+	}
+
 	if (filename) {
 		static constexpr int MAX_ATTEMPTS = 3;
 
@@ -761,9 +892,16 @@ int param_save_default(bool blocking)
 	if (res != PX4_OK) {
 		PX4_ERR("param export failed (%d)", res);
 
-	} else {
-		params_unsaved.reset();
+		for (param_t param = 0; handle_in_range(param); param++) {
+			if (params_saving[param]) {
+				params_unsaved.set(param, true);
+			}
+		}
+	}
 
+	params_saving.reset();
+
+	if (res == PX4_OK) {
 		// backup file
 		if (param_backup_file) {
 			int fd_backup_file = ::open(param_backup_file, O_WRONLY | O_CREAT | O_TRUNC, PX4_O_MODE_666);
@@ -804,7 +942,7 @@ param_load_default()
 	const char *filename = param_get_default_file();
 
 	if (!filename) {
-		return flash_param_load();
+		return param_load(-1);
 	}
 
 	int fd_load = ::open(filename, O_RDONLY);
@@ -821,6 +959,11 @@ param_load_default()
 
 	int result = param_load(fd_load);
 	::close(fd_load);
+
+	if (result == 1) {
+		/* blank file: nothing stored yet */
+		return 1;
+	}
 
 	if (result != 0) {
 		PX4_ERR("error reading parameters from '%s'", filename);
@@ -1066,6 +1209,14 @@ out:
 	return result;
 }
 
+#if defined(FLASH_BASED_PARAMS)
+// A file is never the flash backend's store, so what an import changes is unsaved until a delta carries it.
+// As on the file backend, the import itself does not save.
+static constexpr bool file_import_is_saved = false;
+#else
+static constexpr bool file_import_is_saved = true;
+#endif
+
 static int
 param_import_callback(bson_decoder_t decoder, bson_node_t node)
 {
@@ -1078,7 +1229,14 @@ param_import_callback(bson_decoder_t decoder, bson_node_t node)
 		return 0;
 	}
 
-	param_modify_on_import(node);
+	// A tombstone has no value. The decoder leaves the previous node's in the union and the translations
+	// read it without a type check.
+	const bool tombstone = node->type == BSON_nullptr || node->type == BSON_UNDEFINED;
+
+	// if we do param_set() directly in the translation, set PARAM_SKIP_IMPORT as return value and return here
+	if (!tombstone && param_modify_on_import(node) == param_modify_on_import_ret::PARAM_SKIP_IMPORT) {
+		return 1;
+	}
 
 	// Find the parameter this node represents.  If we don't know it, ignore the node.
 	param_t param = param_find_no_notification(node->name);
@@ -1090,10 +1248,15 @@ param_import_callback(bson_decoder_t decoder, bson_node_t node)
 
 	// Handle setting the parameter from the node
 	switch (node->type) {
+	case BSON_nullptr:
+	case BSON_UNDEFINED:
+		param_reset_internal(param, true, false);
+		return 1;
+
 	case BSON_INT32: {
 			if (param_type(param) == PARAM_TYPE_INT32) {
 				int32_t i = node->i32;
-				param_set_internal(param, &i, true, true);
+				param_set_internal(param, &i, file_import_is_saved, true, true, false);
 				PX4_DEBUG("Imported %s with value %" PRIi32, param_name(param), i);
 
 			} else {
@@ -1105,7 +1268,7 @@ param_import_callback(bson_decoder_t decoder, bson_node_t node)
 	case BSON_DOUBLE: {
 			if (param_type(param) == PARAM_TYPE_FLOAT) {
 				float f = node->d;
-				param_set_internal(param, &f, true, true);
+				param_set_internal(param, &f, file_import_is_saved, true, true, false);
 				PX4_DEBUG("Imported %s with value %f", param_name(param), (double)f);
 
 			} else {
@@ -1125,6 +1288,35 @@ param_import_callback(bson_decoder_t decoder, bson_node_t node)
 static int
 param_import_internal(int fd)
 {
+	/* blank source (nothing stored yet): an empty file, or zeroed/erased
+	 * storage where the BSON document length would be. Unlike the flash
+	 * backend, which scans the whole store, this only inspects the leading
+	 * document length - a length of 0 or -1 can never start a valid BSON
+	 * document, so nothing parseable is diverted here regardless of what
+	 * follows. */
+
+	/* A zero-length regular file is blank. NuttX FAT can't read() a 0-byte
+	 * file (no cluster chain -> error, not EOF), so the content check below
+	 * would miss it; detect it by size. Char-device backends (e.g. FRAM)
+	 * report no meaningful size and fall through to the content check. */
+	struct stat st;
+
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
+		return 1;
+	}
+
+	int32_t doc_size = 0;
+	ssize_t len = read(fd, &doc_size, sizeof(doc_size));
+
+	if (len == 0 || (len == (ssize_t)sizeof(doc_size) && (doc_size == 0 || doc_size == -1))) {
+		return 1;
+	}
+
+	if (lseek(fd, 0, SEEK_SET) != 0) {
+		PX4_ERR("import lseek failed (%d)", errno);
+		return -1;
+	}
+
 	static constexpr int MAX_ATTEMPTS = 3;
 
 	for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -1178,11 +1370,54 @@ param_import_internal(int fd)
 	return -1;
 }
 
+#if defined(FLASH_BASED_PARAMS)
+static int flash_backend_locked(int (*op)())
+{
+	/* Same order as param_save_default: mutex then shutdown lock. Autosave
+	 * uses a trylock, so a compact holds it off the flash programming. */
+	pthread_mutex_lock(&file_mutex);
+
+	int shutdown_lock_ret = px4_shutdown_lock();
+
+	if (shutdown_lock_ret != 0) {
+		PX4_ERR("px4_shutdown_lock() failed (%i)", shutdown_lock_ret);
+	}
+
+	int result = op();
+
+	pthread_mutex_unlock(&file_mutex);
+
+	if (shutdown_lock_ret == 0) {
+		px4_shutdown_unlock();
+	}
+
+	return result;
+}
+
+static int flash_load_locked()
+{
+	/* Reset under the lock so a pending autosave cannot append tombstones
+	 * of the just-cleared RAM before import/compact run. */
+	param_reset_all_internal(false);
+	int result = flash_param_import();
+
+	if (result == 0 || result == 1) {
+		params_unsaved.reset();
+	}
+
+	return result;
+}
+#endif
+
 int
 param_import(int fd)
 {
 	if (fd < 0) {
+#if defined(FLASH_BASED_PARAMS)
+		return flash_backend_locked(flash_param_import);
+#else
 		return flash_param_import();
+#endif
 	}
 
 	return param_import_internal(fd);
@@ -1192,11 +1427,25 @@ int
 param_load(int fd)
 {
 	if (fd < 0) {
-		return flash_param_load();
+#if defined(FLASH_BASED_PARAMS)
+		return flash_backend_locked(flash_load_locked);
+#else
+		return PX4_ERROR;
+#endif
 	}
 
 	param_reset_all_internal(false);
-	return param_import_internal(fd);
+	int result = param_import_internal(fd);
+
+#if !defined(FLASH_BASED_PARAMS)
+
+	if (result >= 0) {
+		params_unsaved.reset();
+	}
+
+#endif
+
+	return result;
 }
 
 void
@@ -1277,4 +1526,27 @@ void param_print_status()
 	perf_print_counter(param_find_perf);
 	perf_print_counter(param_get_perf);
 	perf_print_counter(param_set_perf);
+
+#if defined(CONFIG_PARAM_PRIMARY)
+	struct param_primary_counters counts;
+	param_primary_get_counters(&counts);
+	PX4_INFO("set value requests received: %" PRIu32 ", set value responses sent: %" PRIu32,
+		 counts.set_value_request_received, counts.set_value_response_sent);
+	PX4_INFO("set value requests sent: %" PRIu32 ", set value responses received: %" PRIu32,
+		 counts.set_value_request_sent, counts.set_value_response_received);
+	PX4_INFO("resets sent: %" PRIu32 ", set used requests received: %" PRIu32,
+		 counts.reset_sent, counts.set_used_received);
+#endif
+
+#if defined(CONFIG_PARAM_REMOTE)
+	struct param_remote_counters counts;
+	param_remote_get_counters(&counts);
+	PX4_INFO("set value requests received: %" PRIu32 ", set value responses sent: %" PRIu32,
+		 counts.set_value_request_received, counts.set_value_response_sent);
+	PX4_INFO("set value requests sent: %" PRIu32 ", set value responses received: %" PRIu32,
+		 counts.set_value_request_sent, counts.set_value_response_received);
+	PX4_INFO("resets received: %" PRIu32 ", set used requests sent: %" PRIu32,
+		 counts.reset_received, counts.set_used_sent);
+#endif
+
 }

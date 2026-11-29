@@ -174,7 +174,7 @@ bool VehicleAcceleration::SensorSelectionUpdate(bool force)
 						// clear bias and corrections
 						_bias.zero();
 
-						_calibration.set_device_id(device_id);
+						_calibration.set_device_id(device_id, sensor_accel_sub.get().is_external);
 
 						CheckAndUpdateFilters();
 
@@ -231,9 +231,12 @@ void VehicleAcceleration::Run()
 	}
 
 	// process all outstanding messages
+	int sensor_sub_updates = 0;
 	sensor_accel_s sensor_data;
 
-	while (_sensor_sub.update(&sensor_data)) {
+	while ((sensor_sub_updates < sensor_accel_s::ORB_QUEUE_LENGTH) && _sensor_sub.update(&sensor_data)) {
+		sensor_sub_updates++;
+
 		const Vector3f accel_raw{sensor_data.x, sensor_data.y, sensor_data.z};
 
 		if (accel_raw.isAllFinite()) {

@@ -97,7 +97,7 @@ public:
 	/**
 	 * Select a backend, so that future calls to write_message() only write to the selected
 	 * sel_backend, until unselect_write_backend() is called.
-	 * @param backend
+	 * @param sel_backend
 	 */
 	void select_write_backend(Backend sel_backend);
 	void unselect_write_backend() { select_write_backend(BackendAll); }
@@ -173,7 +173,8 @@ public:
 	{
 		if (_log_writer_file) { _log_writer_file->set_encryption_parameters(algorithm, key_idx, exchange_key_idx); }
 	}
-#endif
+#endif // PX4_CRYPTO
+
 private:
 
 	LogWriterFile *_log_writer_file = nullptr;

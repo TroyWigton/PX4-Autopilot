@@ -57,7 +57,7 @@
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/sensor_combined.h>
 #include <uORB/topics/vehicle_attitude.h>
-#include <uORB/topics/sensor_gps.h>
+#include <uORB/topics/vehicle_gnss.h>
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_magnetometer.h>
 #include <uORB/topics/vehicle_odometry.h>
@@ -70,9 +70,11 @@ using matrix::wrap_pi;
 
 using namespace time_literals;
 
-class AttitudeEstimatorQ : public ModuleBase<AttitudeEstimatorQ>, public ModuleParams, public px4::WorkItem
+class AttitudeEstimatorQ : public ModuleBase, public ModuleParams, public px4::WorkItem
 {
 public:
+
+	static Descriptor desc;
 
 	AttitudeEstimatorQ();
 	~AttitudeEstimatorQ() override = default;
@@ -94,7 +96,7 @@ private:
 
 	bool init_attitude_q();
 
-	void update_gps_position();
+	void update_gnss_position();
 
 	void update_magnetometer();
 
@@ -124,7 +126,7 @@ private:
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
-	uORB::Subscription _vehicle_gps_position_sub{ORB_ID(vehicle_gps_position)};
+	uORB::Subscription _vehicle_gnss_sub{ORB_ID(vehicle_gnss)};
 	uORB::Subscription _vehicle_local_position_sub{ORB_ID(vehicle_local_position)};
 	uORB::Subscription _vehicle_magnetometer_sub{ORB_ID(vehicle_magnetometer)};
 	uORB::Subscription _vehicle_mocap_odometry_sub{ORB_ID(vehicle_mocap_odometry)};
@@ -166,10 +168,12 @@ private:
 		(ParamInt<px4::params::ATT_MAG_DECL_A>)    _param_att_mag_decl_a,
 		(ParamInt<px4::params::ATT_EXT_HDG_M>)     _param_att_ext_hdg_m,
 		(ParamInt<px4::params::ATT_ACC_COMP>)      _param_att_acc_comp,
-		(ParamFloat<px4::params::ATT_BIAS_MAX>)    _param_att_bias_mas,
+		(ParamFloat<px4::params::ATT_BIAS_MAX>)    _param_att_bias_max,
 		(ParamInt<px4::params::SYS_HAS_MAG>)       _param_sys_has_mag
 	)
 };
+
+ModuleBase::Descriptor AttitudeEstimatorQ::desc{task_spawn, custom_command, print_usage};
 
 AttitudeEstimatorQ::AttitudeEstimatorQ() :
 	ModuleParams(nullptr),
@@ -180,6 +184,14 @@ AttitudeEstimatorQ::AttitudeEstimatorQ() :
 
 bool AttitudeEstimatorQ::init()
 {
+	uORB::SubscriptionData<vehicle_attitude_s> vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
+	vehicle_attitude_sub.update();
+
+	if (vehicle_attitude_sub.advertised() && (hrt_elapsed_time(&vehicle_attitude_sub.get().timestamp) < 1_s)) {
+		PX4_ERR("init failed, vehicle_attitude already advertised");
+		return false;
+	}
+
 	if (!_sensors_sub.registerCallback()) {
 		PX4_ERR("callback registration failed");
 		return false;
@@ -192,7 +204,7 @@ void AttitudeEstimatorQ::Run()
 {
 	if (should_exit()) {
 		_sensors_sub.unregisterCallback();
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -205,22 +217,22 @@ void AttitudeEstimatorQ::Run()
 		update_magnetometer();
 		update_visual_odometry();
 		update_motion_capture_odometry();
-		update_gps_position();
+		update_gnss_position();
 		update_vehicle_local_position();
 		update_vehicle_attitude();
 	}
 }
 
-void AttitudeEstimatorQ::update_gps_position()
+void AttitudeEstimatorQ::update_gnss_position()
 {
-	if (_vehicle_gps_position_sub.updated()) {
-		sensor_gps_s gps;
+	if (_vehicle_gnss_sub.updated()) {
+		vehicle_gnss_s gnss;
 
-		if (_vehicle_gps_position_sub.update(&gps)) {
-			if (_param_att_mag_decl_a.get() && (gps.eph < 20.0f)) {
+		if (_vehicle_gnss_sub.update(&gnss)) {
+			if (_param_att_mag_decl_a.get() && (gnss.receiver.eph < 20.0f)) {
 				// set magnetic declination automatically
-				update_mag_declination(get_mag_declination_radians((float)gps.latitude_deg,
-						       (float)gps.longitude_deg));
+				float mag_decl_deg = get_mag_declination_degrees(gnss.receiver.latitude, gnss.receiver.longitude);
+				update_mag_declination(math::radians(mag_decl_deg));
 			}
 		}
 	}
@@ -586,8 +598,8 @@ int AttitudeEstimatorQ::task_spawn(int argc, char *argv[])
 	AttitudeEstimatorQ *instance = new AttitudeEstimatorQ();
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init()) {
 			return PX4_OK;
@@ -598,8 +610,8 @@ int AttitudeEstimatorQ::task_spawn(int argc, char *argv[])
 	}
 
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
@@ -626,5 +638,5 @@ Attitude estimator q.
 
 extern "C" __EXPORT int attitude_estimator_q_main(int argc, char *argv[])
 {
-	return AttitudeEstimatorQ::main(argc, argv);
+	return ModuleBase::main(AttitudeEstimatorQ::desc, argc, argv);
 }

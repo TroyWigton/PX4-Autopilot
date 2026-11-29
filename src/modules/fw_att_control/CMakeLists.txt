@@ -38,11 +38,12 @@ px4_add_module(
 		FixedwingAttitudeControl.cpp
 		FixedwingAttitudeControl.hpp
 
-		ecl_controller.cpp
-		ecl_pitch_controller.cpp
-		ecl_roll_controller.cpp
-		ecl_wheel_controller.cpp
-		ecl_yaw_controller.cpp
+		fw_wheel_controller.cpp
+	MODULE_CONFIG
+		fw_att_control_params.yaml
 	DEPENDS
+		airspeed
 		px4_work_queue
 	)
+
+px4_add_unit_gtest(SRC FixedwingAttitudeControlTest.cpp LINKLIBS modules__fw_att_control)

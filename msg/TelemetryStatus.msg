@@ -32,7 +32,10 @@ uint32 rx_message_lost_count
 uint32 rx_buffer_overruns               # number of RX buffer overruns
 uint32 rx_parse_errors                  # number of parse errors
 uint32 rx_packet_drop_count             # number of packet drops
-float32 rx_message_lost_rate
+uint32 rx_unknown_message_count         # number of messages not in the dialect, not processed
+uint32 rx_bad_signature_count           # number of messages with missing or invalid signature, not processed
+uint32 rx_bad_crc_count                 # number of known messages dropped for a bad CRC
+float32 rx_message_lost_rate            # fraction of messages lost (0 to 1)
 
 
 uint64 HEARTBEAT_TIMEOUT_US = 2500000       # Heartbeat timeout (tolerate missing 1 + jitter)
@@ -43,6 +46,7 @@ bool heartbeat_type_gcs                     # MAV_TYPE_GCS
 bool heartbeat_type_onboard_controller      # MAV_TYPE_ONBOARD_CONTROLLER
 bool heartbeat_type_gimbal                  # MAV_TYPE_GIMBAL
 bool heartbeat_type_adsb                    # MAV_TYPE_ADSB
+bool heartbeat_type_flarm                   # MAV_TYPE_FLARM
 bool heartbeat_type_camera                  # MAV_TYPE_CAMERA
 bool heartbeat_type_parachute               # MAV_TYPE_PARACHUTE
 bool heartbeat_type_open_drone_id           # MAV_TYPE_ODID
@@ -51,13 +55,11 @@ bool heartbeat_type_open_drone_id           # MAV_TYPE_ODID
 bool heartbeat_component_telemetry_radio    # MAV_COMP_ID_TELEMETRY_RADIO
 bool heartbeat_component_log                # MAV_COMP_ID_LOG
 bool heartbeat_component_osd                # MAV_COMP_ID_OSD
-bool heartbeat_component_obstacle_avoidance # MAV_COMP_ID_OBSTACLE_AVOIDANCE
 bool heartbeat_component_vio                # MAV_COMP_ID_VISUAL_INERTIAL_ODOMETRY
 bool heartbeat_component_pairing_manager    # MAV_COMP_ID_PAIRING_MANAGER
 bool heartbeat_component_udp_bridge         # MAV_COMP_ID_UDP_BRIDGE
 bool heartbeat_component_uart_bridge        # MAV_COMP_ID_UART_BRIDGE
 
 # Misc component health
-bool avoidance_system_healthy
 bool open_drone_id_system_healthy
 bool parachute_system_healthy

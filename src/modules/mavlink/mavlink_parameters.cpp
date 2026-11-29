@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *   Copyright (c) 2015-2018 PX4 Development Team. All rights reserved.
+ *   Copyright (c) 2015-2025 PX4 Development Team. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -38,6 +38,7 @@
  * @author Anton Babushkin <anton.babushkin@me.com>
  * @author Lorenz Meier <lorenz@px4.io>
  * @author Beat Kueng <beat@px4.io>
+ * @author Hamish Willee <hamishwillee@gmail.com>
  */
 
 #include <stdio.h>
@@ -46,7 +47,7 @@
 #include "mavlink_main.h"
 #include <lib/systemlib/mavlink_log.h>
 
-MavlinkParametersManager::MavlinkParametersManager(Mavlink *mavlink) :
+MavlinkParametersManager::MavlinkParametersManager(Mavlink &mavlink) :
 	_mavlink(mavlink)
 {
 }
@@ -57,16 +58,145 @@ MavlinkParametersManager::get_size()
 	return MAVLINK_MSG_ID_PARAM_VALUE_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES;
 }
 
+bool
+MavlinkParametersManager::take_send_budget()
+{
+	const hrt_abstime now = hrt_absolute_time();
+	const float message_bytes = MAVLINK_MSG_ID_PARAM_VALUE_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES;
+
+	// Historic behaviour: low bandwidth mode caps the dump at 8 Hz, so keep
+	// that as a hard spacing on those links.
+	if ((_mavlink.get_mode() == Mavlink::MAVLINK_MODE_LOW_BANDWIDTH) &&
+	    (now < _last_param_sent_timestamp + 125_ms)) {
+		return false;
+	}
+
+	const int datarate = _mavlink.get_data_rate();
+
+	if (datarate <= 0) {
+		// Nothing to spread the dump over, so don't hold it back.
+		_last_param_sent_timestamp = now;
+		return true;
+	}
+
+	const float rate = (float)datarate * _mavlink.bulk_bandwidth_share();
+
+	if (_budget_timestamp != 0) {
+		_budget_bytes += rate * (float)(now - _budget_timestamp) / 1e6f;
+	}
+
+	_budget_timestamp = now;
+
+	// Let a batch build up, but no more: a link that has been idle must not be
+	// able to spend minutes of credit at once and swamp the radio, which is
+	// what the pacing is here to prevent in the first place.
+	_budget_bytes = math::min(_budget_bytes, message_bytes * kMaxBudgetMessages);
+
+	if (_budget_bytes < message_bytes) {
+		return false;
+	}
+
+	_budget_bytes -= message_bytes;
+	_last_param_sent_timestamp = now;
+	return true;
+}
+
+#if defined(CONFIG_MAVLINK_UAVCAN_PARAMETERS)
+
+void
+MavlinkParametersManager::update_observed_camera_components()
+{
+	camera_status_s cam_status {};
+
+	while (_camera_status_sub.update(&cam_status)) {
+		if (cam_status.active_comp_id >= MAV_COMP_ID_CAMERA
+		    && cam_status.active_comp_id <= MAV_COMP_ID_CAMERA6) {
+			_camera_comp_last_seen[cam_status.active_comp_id - MAV_COMP_ID_CAMERA] = cam_status.timestamp;
+		}
+	}
+
+	// Warn once per comp ID when a MAVLink camera and a DroneCAN node share an
+	// ID in 100..105. Camera takes precedence at the UAVCAN bridge, so the CAN
+	// node's params become unreachable via MAVLink until the user reassigns
+	// the CAN node ID. Fires regardless of which side joined first.
+	static constexpr uint8_t kAllWarned = (1u << CAMERA_COMP_ID_COUNT) - 1;
+
+	if (_camera_cannode_collision_warned_mask == kAllWarned) {
+		return;
+	}
+
+	for (unsigned i = 0; i < CAMERA_COMP_ID_COUNT; ++i) {
+		const uint8_t warn_bit = 1u << i;
+
+		if (_camera_cannode_collision_warned_mask & warn_bit) {
+			continue;
+		}
+
+		if (_camera_comp_last_seen[i] == 0
+		    || hrt_elapsed_time(&_camera_comp_last_seen[i]) >= CAMERA_OBSERVATION_TIMEOUT) {
+			continue;
+		}
+
+		const uint8_t comp_id = MAV_COMP_ID_CAMERA + i;
+
+		if (is_dronecan_node_online(comp_id)) {
+			_camera_cannode_collision_warned_mask |= warn_bit;
+			mavlink_log_warning(_mavlink.get_mavlink_log_pub(),
+					    "CAN node %u blocked by MAV camera (reassign ID)",
+					    comp_id);
+		}
+	}
+}
+
+bool
+MavlinkParametersManager::is_observed_mavlink_camera(uint8_t target_component) const
+{
+	if (target_component < MAV_COMP_ID_CAMERA || target_component > MAV_COMP_ID_CAMERA6) {
+		return false;
+	}
+
+	const hrt_abstime last_seen = _camera_comp_last_seen[target_component - MAV_COMP_ID_CAMERA];
+
+	if (last_seen == 0) {
+		return false;
+	}
+
+	return hrt_elapsed_time(&last_seen) < CAMERA_OBSERVATION_TIMEOUT;
+}
+
+bool
+MavlinkParametersManager::is_dronecan_node_online(uint8_t node_id)
+{
+	dronecan_node_status_s status {};
+
+	for (auto &sub : _dronecan_node_status_subs) {
+		if (sub.copy(&status)
+		    && status.node_id == node_id
+		    && status.mode != dronecan_node_status_s::MODE_OFFLINE
+		    && hrt_elapsed_time(&status.timestamp) < CAMERA_OBSERVATION_TIMEOUT) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+#endif // CONFIG_MAVLINK_UAVCAN_PARAMETERS
+
 void
 MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 {
+#if defined(CONFIG_MAVLINK_UAVCAN_PARAMETERS)
+	update_observed_camera_components();
+#endif // CONFIG_MAVLINK_UAVCAN_PARAMETERS
+
 	switch (msg->msgid) {
 	case MAVLINK_MSG_ID_PARAM_REQUEST_LIST: {
 			/* request all parameters */
 			mavlink_param_request_list_t req_list;
 			mavlink_msg_param_request_list_decode(msg, &req_list);
 
-			if (req_list.target_system == mavlink_system.sysid &&
+			if (mavlink_target_system(msg, req_list.target_system) == mavlink_system.sysid &&
 			    (req_list.target_component == mavlink_system.compid || req_list.target_component == MAV_COMP_ID_ALL)) {
 				if (_send_all_index < 0) {
 					_send_all_index = PARAM_HASH;
@@ -79,7 +209,8 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 
 #if defined(CONFIG_MAVLINK_UAVCAN_PARAMETERS)
 
-			if (req_list.target_system == mavlink_system.sysid && req_list.target_component < 127 &&
+			if (mavlink_target_system(msg, req_list.target_system) == mavlink_system.sysid && req_list.target_component < 127 &&
+			    !is_observed_mavlink_camera(req_list.target_component) &&
 			    (req_list.target_component != mavlink_system.compid || req_list.target_component == MAV_COMP_ID_ALL)) {
 				// publish list request to UAVCAN driver via uORB.
 				uavcan_parameter_request_s req{};
@@ -99,7 +230,7 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 			mavlink_param_set_t set;
 			mavlink_msg_param_set_decode(msg, &set);
 
-			if (set.target_system == mavlink_system.sysid &&
+			if (mavlink_target_system(msg, set.target_system) == mavlink_system.sysid &&
 			    (set.target_component == mavlink_system.compid || set.target_component == MAV_COMP_ID_ALL)) {
 
 				/* local name buffer to enforce null-terminated string */
@@ -111,9 +242,12 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 				/* Whatever the value is, we're being told to stop sending */
 				if (strncmp(name, "_HASH_CHECK", sizeof(name)) == 0) {
 
-					if (_mavlink->hash_check_enabled()) {
+					if (_mavlink.hash_check_enabled()) {
 						_send_all_index = -1;
 					}
+
+					/* Error report that _HASH_CHECK parameter is read-only */
+					send_error(MAV_PARAM_ERROR_READ_ONLY, name, -1, msg->sysid, msg->compid);
 
 					/* No other action taken, return */
 					return;
@@ -124,10 +258,23 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 
 				if (param == PARAM_INVALID) {
 					PX4_ERR("unknown param: %s", name);
+					send_error(MAV_PARAM_ERROR_DOES_NOT_EXIST, name, -1, msg->sysid, msg->compid);
+
+				} else if (!((set.param_type == MAV_PARAM_TYPE_INT32) || (set.param_type == MAV_PARAM_TYPE_REAL32))) {
+					PX4_ERR("param type unsupported: %s", name);
+					send_error(MAV_PARAM_ERROR_TYPE_UNSUPPORTED, name, -1, msg->sysid, msg->compid);
+					send_param(param);
 
 				} else if (!((param_type(param) == PARAM_TYPE_INT32 && set.param_type == MAV_PARAM_TYPE_INT32) ||
 					     (param_type(param) == PARAM_TYPE_FLOAT && set.param_type == MAV_PARAM_TYPE_REAL32))) {
 					PX4_ERR("param types mismatch param: %s", name);
+					send_error(MAV_PARAM_ERROR_TYPE_MISMATCH, name, -1, msg->sysid, msg->compid);
+					send_param(param);
+
+				} else if (param_is_readonly(param)) {
+					PX4_WARN("param %s is read-only", name);
+					send_error(MAV_PARAM_ERROR_READ_ONLY, name, -1, msg->sysid, msg->compid);
+					send_param(param);
 
 				} else {
 					// According to the mavlink spec we should always acknowledge a write operation.
@@ -138,7 +285,8 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 
 #if defined(CONFIG_MAVLINK_UAVCAN_PARAMETERS)
 
-			if (set.target_system == mavlink_system.sysid && set.target_component < 127 &&
+			if (mavlink_target_system(msg, set.target_system) == mavlink_system.sysid && set.target_component < 127 &&
+			    !is_observed_mavlink_camera(set.target_component) &&
 			    (set.target_component != mavlink_system.compid || set.target_component == MAV_COMP_ID_ALL)) {
 				// publish set request to UAVCAN driver via uORB.
 				uavcan_parameter_request_s req{};
@@ -172,7 +320,7 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 			mavlink_param_request_read_t req_read;
 			mavlink_msg_param_request_read_decode(msg, &req_read);
 
-			if (req_read.target_system == mavlink_system.sysid &&
+			if (mavlink_target_system(msg, req_read.target_system) == mavlink_system.sysid &&
 			    (req_read.target_component == mavlink_system.compid || req_read.target_component == MAV_COMP_ID_ALL)) {
 
 				/* when no index is given, loop through string ids and compare them */
@@ -189,7 +337,9 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 						strncpy(param_value.param_id, HASH_PARAM, MAVLINK_MSG_PARAM_VALUE_FIELD_PARAM_ID_LEN);
 						param_value.param_type = MAV_PARAM_TYPE_UINT32;
 						memcpy(&param_value.param_value, &hash, sizeof(hash));
-						mavlink_msg_param_value_send_struct(_mavlink->get_channel(), &param_value);
+						_mavlink.lock_send();
+						mavlink_msg_param_value_send_struct(_mavlink.get_channel(), &param_value);
+						_mavlink.unlock_send();
 
 					} else {
 						/* local name buffer to enforce null-terminated string */
@@ -198,25 +348,54 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 						/* enforce null termination */
 						name[MAVLINK_MSG_PARAM_VALUE_FIELD_PARAM_ID_LEN] = '\0';
 						/* attempt to find parameter and send it */
-						send_param(param_find_no_notification(name));
+
+						const int result = send_param(param_find_no_notification(name));
+
+						if (result == 1) {
+							PX4_ERR("Unknown param name: %s", name);
+							send_error(MAV_PARAM_ERROR_DOES_NOT_EXIST, name, -1, msg->sysid, msg->compid);
+
+						} else if (result == 2) {
+							PX4_ERR("Failed loading param from storage: %s", name);
+							send_error(MAV_PARAM_ERROR_READ_FAIL, name, -1, msg->sysid, msg->compid);
+
+						} else if (result == 3) {
+							/* TX buffer full: param exists but could not be sent.
+							 * Skip silently and let the GCS retry on timeout
+							 * instead of reporting DOES_NOT_EXIST.
+							 */
+							PX4_WARN("param '%s' read skipped: TX buffer full", name);
+						}
 					}
 
 				} else {
+
 					/* when index is >= 0, send this parameter again */
 					int ret = send_param(param_for_used_index(req_read.param_index));
 
 					if (ret == 1) {
-						PX4_ERR("unknown param ID: %i", req_read.param_index);
+						PX4_ERR("Unknown param index: %i", req_read.param_index);
+						send_error(MAV_PARAM_ERROR_DOES_NOT_EXIST, nullptr, req_read.param_index, msg->sysid, msg->compid);
 
 					} else if (ret == 2) {
-						PX4_ERR("failed loading param from storage ID: %i", req_read.param_index);
+						PX4_ERR("Failed loading param from storage index: %i", req_read.param_index);
+						send_error(MAV_PARAM_ERROR_READ_FAIL, nullptr, req_read.param_index, msg->sysid, msg->compid);
+
+					} else if (ret == 3) {
+						/* TX buffer full: param exists but could not be sent.
+						 * Skip silently and let the GCS retry on timeout
+						 * instead of reporting DOES_NOT_EXIST.
+						 */
+						PX4_WARN("param index %i read skipped: TX buffer full", req_read.param_index);
+
 					}
 				}
 			}
 
 #if defined(CONFIG_MAVLINK_UAVCAN_PARAMETERS)
 
-			if (req_read.target_system == mavlink_system.sysid && req_read.target_component < 127 &&
+			if (mavlink_target_system(msg, req_read.target_system) == mavlink_system.sysid && req_read.target_component < 127 &&
+			    !is_observed_mavlink_camera(req_read.target_component) &&
 			    (req_read.target_component != mavlink_system.compid || req_read.target_component == MAV_COMP_ID_ALL)) {
 				// publish set request to UAVCAN driver via uORB.
 				uavcan_parameter_request_s req{};
@@ -241,7 +420,7 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 			mavlink_param_map_rc_t map_rc;
 			mavlink_msg_param_map_rc_decode(msg, &map_rc);
 
-			if (map_rc.target_system == mavlink_system.sysid &&
+			if (mavlink_target_system(msg, map_rc.target_system) == mavlink_system.sysid &&
 			    (map_rc.target_component == mavlink_system.compid ||
 			     map_rc.target_component == MAV_COMP_ID_ALL)) {
 
@@ -249,7 +428,7 @@ MavlinkParametersManager::handle_message(const mavlink_message_t *msg)
 				size_t i = map_rc.parameter_rc_channel_index;
 
 				if (i >= sizeof(_rc_param_map.param_index) / sizeof(_rc_param_map.param_index[0])) {
-					mavlink_log_warning(_mavlink->get_mavlink_log_pub(), "parameter_rc_channel_index out of bounds\t");
+					mavlink_log_warning(_mavlink.get_mavlink_log_pub(), "parameter_rc_channel_index out of bounds\t");
 					events::send(events::ID("mavlink_param_rc_chan_out_of_bounds"), events::Log::Warning,
 						     "parameter_rc_channel_index out of bounds");
 					break;
@@ -292,10 +471,6 @@ MavlinkParametersManager::send()
 		param_find("BAT_CRIT_THR");
 		param_find("BAT_EMERGEN_THR");
 		param_find("BAT_LOW_THR");
-		param_find("BAT_N_CELLS");     // deprecated
-		param_find("BAT_V_CHARGED");   // deprecated
-		param_find("BAT_V_EMPTY");     // deprecated
-		param_find("BAT_V_LOAD_DROP"); // deprecated
 		param_find("CAL_ACC0_ID");
 		param_find("CAL_GYRO0_ID");
 		param_find("CAL_MAG0_ID");
@@ -314,12 +489,15 @@ MavlinkParametersManager::send()
 		param_find("TRIG_MODE");
 		param_find("UAVCAN_ENABLE");
 
+		// parameter only used in startup script but should show on ground station
+		param_find("SYS_PARAM_VER");
+
 		_first_send = true;
 	}
 
 	int max_num_to_send;
 
-	if (_mavlink->get_protocol() == Protocol::SERIAL && !_mavlink->is_usb_uart()) {
+	if (_mavlink.get_protocol() == Protocol::SERIAL && !_mavlink.is_usb_uart()) {
 		max_num_to_send = 3;
 
 	} else {
@@ -330,7 +508,7 @@ MavlinkParametersManager::send()
 	int i = 0;
 
 	// Send while burst is not exceeded, we still have buffer space and still something to send
-	while ((i++ < max_num_to_send) && (_mavlink->get_free_tx_buf() >= get_size()) && !_mavlink->radio_status_critical()
+	while ((i++ < max_num_to_send) && (_mavlink.get_free_tx_buf() >= get_size()) && !_mavlink.radio_status_critical()
 	       && send_params()) {}
 }
 
@@ -394,7 +572,7 @@ MavlinkParametersManager::send_untransmitted()
 					break;
 				}
 			}
-		} while ((_mavlink->get_free_tx_buf() >= get_size()) && !_mavlink->radio_status_critical()
+		} while ((_mavlink.get_free_tx_buf() >= get_size()) && !_mavlink.radio_status_critical()
 			 && (_param_update_index < (int) param_count()));
 
 		// Flag work as done once all params have been sent
@@ -409,6 +587,14 @@ MavlinkParametersManager::send_untransmitted()
 bool
 MavlinkParametersManager::send_one()
 {
+	// Throttle the parameter dump to its share of the configured link budget.
+	// Otherwise the only limit is the local UART buffer, which on a slow radio
+	// link means we hand the radio far more than it can carry over the air and
+	// it silently drops packets - including the telemetry sharing the link.
+	if (!take_send_budget()) {
+		return false;
+	}
+
 	if (_send_all_index >= 0) {
 		/* send all parameters if requested, but only after the system has booted */
 
@@ -426,7 +612,7 @@ MavlinkParametersManager::send_one()
 			strncpy(msg.param_id, HASH_PARAM, MAVLINK_MSG_PARAM_VALUE_FIELD_PARAM_ID_LEN);
 			msg.param_type = MAV_PARAM_TYPE_UINT32;
 			memcpy(&msg.param_value, &hash, sizeof(hash));
-			mavlink_msg_param_value_send_struct(_mavlink->get_channel(), &msg);
+			mavlink_msg_param_value_send_struct(_mavlink.get_channel(), &msg);
 
 			/* after this we should start sending all params */
 			_send_all_index = 0;
@@ -445,7 +631,15 @@ MavlinkParametersManager::send_one()
 		} while (p != PARAM_INVALID && !param_used(p));
 
 		if (p != PARAM_INVALID) {
-			send_param(p);
+			// send_param() returns 1 when there is no room in the TX buffer
+			// (p is valid here). Retry this one next time rather than dropping
+			// it silently, the index was already advanced. Any other failure
+			// will not clear by retrying, so skip the parameter instead of
+			// stalling the dump on it.
+			if (send_param(p) == 1) {
+				_send_all_index--;
+				return false;
+			}
 		}
 
 		if ((p == PARAM_INVALID) || (_send_all_index >= (int) param_count())) {
@@ -463,13 +657,17 @@ MavlinkParametersManager::send_one()
 int
 MavlinkParametersManager::send_param(param_t param, int component_id)
 {
+
 	if (param == PARAM_INVALID) {
 		return 1;
 	}
 
 	/* no free TX buf to send this param */
-	if (_mavlink->get_free_tx_buf() < MAVLINK_MSG_ID_PARAM_VALUE_LEN) {
-		return 1;
+	if (_mavlink.get_free_tx_buf() < MAVLINK_MSG_ID_PARAM_VALUE_LEN) {
+		/* distinct from 1 (PARAM_INVALID) so callers do not report
+		 * MAV_PARAM_ERROR_DOES_NOT_EXIST for an existing param
+		 */
+		return 3;
 	}
 
 	mavlink_param_value_t msg;
@@ -533,16 +731,82 @@ MavlinkParametersManager::send_param(param_t param, int component_id)
 		msg.param_type = MAVLINK_TYPE_FLOAT;
 	}
 
+	// send_param can be called from the periodic send path (lock_send already
+	// held by Mavlink::task_main) or from the incoming handle_message path
+	// (no outer lock). Take lock_send here to cover the latter — the mutex
+	// is recursive so the nested case is fine.
+	_mavlink.lock_send();
+
 	/* default component ID */
 	if (component_id < 0) {
-		mavlink_msg_param_value_send_struct(_mavlink->get_channel(), &msg);
+		mavlink_msg_param_value_send_struct(_mavlink.get_channel(), &msg);
+
+	} else {
+		// Re-pack the message with a passed component ID
+		mavlink_message_t mavlink_packet;
+		mavlink_msg_param_value_encode_chan(mavlink_system.sysid, component_id, _mavlink.get_channel(), &mavlink_packet, &msg);
+		_mavlink_resend_uart(_mavlink.get_channel(), &mavlink_packet);
+	}
+
+	_mavlink.unlock_send();
+
+	_last_param_sent = hrt_absolute_time();
+
+	return 0;
+}
+
+
+int MavlinkParametersManager:: send_error(MAV_PARAM_ERROR error, const char *param_id, const int param_index,
+		const uint32_t target_sysid, const int target_compid,
+		int component_id)
+{
+	/* no free TX buf to send this param error message */
+	if (_mavlink.get_free_tx_buf() < MAVLINK_MSG_ID_PARAM_ERROR_LEN) {
+		return 1;
+	}
+
+	mavlink_param_error_t msg;
+	msg.target_component = target_compid;
+	msg.error = error;
+
+	if (param_index > -1) { // param_id is not used
+
+		msg.param_index = param_index;
+
+	} else {
+#if defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-truncation"
+#endif
+		/*
+		 * coverity[buffer_size_warning : FALSE]
+		 *
+		 * The MAVLink spec does not require the string to be NUL-terminated if it
+		 * has length 16. In this case the receiving end needs to terminate it
+		 * when copying it.
+		 */
+		strncpy(msg.param_id, param_id, MAVLINK_MSG_PARAM_ERROR_FIELD_PARAM_ID_LEN);
+#if defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC diagnostic pop
+#endif/* code */
+	}
+
+	_mavlink.lock_send();
+
+	/* default component ID */
+	if (component_id < 0) {
+		mavlink_msg_send_struct_target(_mavlink.get_channel(), PARAM_ERROR, &msg, target_sysid);
 
 	} else {
 		// Re-pack the message with a different component ID
 		mavlink_message_t mavlink_packet;
-		mavlink_msg_param_value_encode_chan(mavlink_system.sysid, component_id, _mavlink->get_channel(), &mavlink_packet, &msg);
-		_mavlink_resend_uart(_mavlink->get_channel(), &mavlink_packet);
+		// pack_chan() rather than encode_chan(), only it keeps a target system above 255
+		mavlink_msg_param_error_pack_chan(mavlink_system.sysid, component_id, _mavlink.get_channel(), &mavlink_packet,
+						  target_sysid, msg.target_component, msg.param_id, msg.param_index, msg.error);
+		_mavlink_resend_uart(_mavlink.get_channel(), &mavlink_packet);
 	}
+
+	_mavlink.unlock_send();
 
 	return 0;
 }
@@ -551,6 +815,14 @@ MavlinkParametersManager::send_param(param_t param, int component_id)
 
 bool MavlinkParametersManager::send_uavcan()
 {
+	// a node that never answers must not hold the queue forever: drop its request and move on
+	if (_uavcan_waiting_for_request_response && (_uavcan_open_request_list != nullptr)
+	    && (hrt_elapsed_time(&_uavcan_request_time) > UAVCAN_REQUEST_TIMEOUT)) {
+		PX4_DEBUG("no reply from node %u for parameter request, dropping it", _uavcan_open_request_list->req.node_id);
+		dequeue_uavcan_request();
+		request_next_uavcan_parameter();
+	}
+
 	/* Send parameter values received from the UAVCAN topic */
 	uavcan_parameter_value_s value{};
 
@@ -595,9 +867,9 @@ bool MavlinkParametersManager::send_uavcan()
 
 		// Re-pack the message with the UAVCAN node ID
 		mavlink_message_t mavlink_packet{};
-		mavlink_msg_param_value_encode_chan(mavlink_system.sysid, value.node_id, _mavlink->get_channel(), &mavlink_packet,
+		mavlink_msg_param_value_encode_chan(mavlink_system.sysid, value.node_id, _mavlink.get_channel(), &mavlink_packet,
 						    &msg);
-		_mavlink_resend_uart(_mavlink->get_channel(), &mavlink_packet);
+		_mavlink_resend_uart(_mavlink.get_channel(), &mavlink_packet);
 
 		return true;
 	}
@@ -614,6 +886,7 @@ void MavlinkParametersManager::request_next_uavcan_parameter()
 		_uavcan_parameter_request_pub.publish(req);
 
 		_uavcan_waiting_for_request_response = true;
+		_uavcan_request_time = hrt_absolute_time();
 	}
 }
 
@@ -626,6 +899,12 @@ void MavlinkParametersManager::enque_uavcan_request(uavcan_parameter_request_s *
 	}
 
 	_uavcan_open_request_list_item *new_reqest = new _uavcan_open_request_list_item;
+
+	if (new_reqest == nullptr) {
+		PX4_ERR("uavcan request alloc failed");
+		return;
+	}
+
 	new_reqest->req = *req;
 	new_reqest->next = nullptr;
 

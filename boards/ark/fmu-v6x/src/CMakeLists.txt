@@ -55,11 +55,8 @@ else()
 		init.c
 		led.c
 		mtd.cpp
-		manifest.c
 		sdio.c
 		spi.cpp
-		spix_sync.c
-		spix_sync.h
 		timer_config.cpp
 		usb.c
 	)

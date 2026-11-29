@@ -38,13 +38,19 @@
 #include <string.h>
 #include <errno.h>
 
+#include <containers/LockGuard.hpp>
 #include <mathlib/mathlib.h>
 #include <px4_platform_common/posix.h>
-#include <px4_platform_common/crypto.h>
 #include <px4_platform_common/log.h>
-#ifdef __PX4_NUTTX
-#include <systemlib/hardfault_log.h>
-#endif /* __PX4_NUTTX */
+
+#if defined(PX4_CRYPTO)
+# include <px4_platform_common/crypto.h>
+#endif // PX4_CRYPTO
+
+#if defined(__PX4_NUTTX)
+# include <malloc.h>
+# include <systemlib/hardfault_log.h>
+#endif // __PX4_NUTTX
 
 using namespace time_literals;
 
@@ -60,11 +66,13 @@ LogWriterFile::LogWriterFile(size_t buffer_size)
 	//We always write larger chunks (orb messages) to the buffer, so the buffer
 	//needs to be larger than the minimum write chunk (300 is somewhat arbitrary)
 	{
-		math::max(buffer_size, _min_write_chunk + 300),
+		buffer_size,
+		_min_write_chunk + 300,
 		perf_alloc(PC_ELAPSED, "logger_sd_write"), perf_alloc(PC_ELAPSED, "logger_sd_fsync")},
 
 	{
 		300, // buffer size for the mission log (can be kept fairly small)
+		1,
 		perf_alloc(PC_ELAPSED, "logger_sd_write_mission"), perf_alloc(PC_ELAPSED, "logger_sd_fsync_mission")}
 }
 {
@@ -84,7 +92,7 @@ LogWriterFile::~LogWriterFile()
 }
 
 #if defined(PX4_CRYPTO)
-bool LogWriterFile::init_logfile_encryption(const char *filename)
+bool LogWriterFile::init_logfile_encryption(const LogType type)
 {
 	if (_algorithm == CRYPTO_NONE) {
 		_min_blocksize = 1;
@@ -147,39 +155,18 @@ bool LogWriterFile::init_logfile_encryption(const char *filename)
 
 	rsa_crypto.close();
 
-	// Write the encrypted key to the disk
-
-	// Allocate a buffer for filename
-	size_t fnlen = strlen(filename);
-	char *tmp_buf = (char *)malloc(fnlen + 1);
-
-	if (!tmp_buf) {
-		PX4_ERR("out of memory");
-		free(key);
-		return false;
-	}
-
-	// Copy the original logfile name, and append 'k' to the filename
-
-	memcpy(tmp_buf, filename, fnlen + 1);
-	tmp_buf[fnlen - 1] = 'k';
-	tmp_buf[fnlen] = 0;
-
-	int key_fd = ::open((const char *)tmp_buf, O_CREAT | O_WRONLY, PX4_O_MODE_666);
-
-	// The file name is no longer needed, free it
-	free(tmp_buf);
-	tmp_buf = nullptr;
+	// Write the encrypted key to the beginning of the opened log file
+	int key_fd = _buffers[(int)type].fd();
 
 	if (key_fd < 0) {
-		PX4_ERR("Can't open key file, errno: %d", errno);
+		PX4_ERR("Log file not open for storing the key, errno: %d", errno);
 		free(key);
 		return false;
 	}
 
-	// write the header to the key exchange file
+	// write header and key to the beginning of the log file
 	struct ulog_key_header_s keyfile_header = {
-		.magic = {'U', 'L', 'o', 'g', 'K', 'e', 'y'},
+		.magic = {'U', 'L', 'o', 'g', 'E', 'n', 'c'},
 		.hdr_ver = 1,
 		.timestamp = hrt_absolute_time(),
 		.exchange_algorithm = CRYPTO_RSA_OAEP,
@@ -188,20 +175,14 @@ bool LogWriterFile::init_logfile_encryption(const char *filename)
 		.initdata_size = (uint16_t)nonce_size
 	};
 
-	size_t hdr_sz = ::write(key_fd, (uint8_t *)&keyfile_header, sizeof(keyfile_header));
-	size_t written = 0;
-
-	if (hdr_sz == sizeof(keyfile_header)) {
-		// Header write succeeded, write the  key
-		written = ::write(key_fd, key, key_size + nonce_size);
-	}
+	size_t written = ::write(key_fd, (uint8_t *)&keyfile_header, sizeof(keyfile_header));
+	written += ::write(key_fd, key, key_size + nonce_size);
 
 	// Free temporary memory allocations
 	free(key);
-	::close(key_fd);
 
 	// Check that writing to the disk succeeded
-	if (written != key_size + nonce_size) {
+	if (written != sizeof(keyfile_header) + key_size + nonce_size) {
 		PX4_ERR("Writing the encryption key to disk fail");
 		return false;
 	}
@@ -237,29 +218,37 @@ bool LogWriterFile::start_log(LogType type, const char *filename)
 		}
 	}
 
-#if PX4_CRYPTO
-	bool enc_init = init_logfile_encryption(filename);
+	{
+		// The writer thread may already run for the other log type and reads the buffer state under the lock
+		LockGuard lg{_mtx};
 
-	if (!enc_init) {
-		PX4_ERR("Failed to start encrypted logging");
-		_crypto.close();
-		return false;
-	}
+		if (!_buffers[(int)type].start_log(filename)) {
+			return false;
+		}
+
+#if PX4_CRYPTO
+		bool enc_init = init_logfile_encryption(type);
+
+		if (!enc_init) {
+			PX4_ERR("Failed to start encrypted logging");
+			_crypto.close();
+			_buffers[(int)type]._should_run.store(false);
+			_buffers[(int)type].close_file();
+			_buffers[(int)type].reset();
+			return false;
+		}
 
 #endif
-
-	if (_buffers[(int)type].start_log(filename)) {
-		PX4_INFO("Opened %s log file: %s", log_type_str(type), filename);
-		notify();
-		return true;
 	}
 
-	return false;
+	PX4_INFO("Opened %s log file: %s", log_type_str(type), filename);
+	notify();
+	return true;
 }
 
 int LogWriterFile::hardfault_store_filename(const char *log_file)
 {
-#if defined(__PX4_NUTTX) && defined(px4_savepanic)
+#if defined(__PX4_NUTTX) && defined(px4_savepanic) && defined(HARDFAULT_ULOG_PATH)
 	int fd = open(HARDFAULT_ULOG_PATH, O_TRUNC | O_WRONLY | O_CREAT);
 
 	if (fd < 0) {
@@ -292,7 +281,7 @@ int LogWriterFile::hardfault_store_filename(const char *log_file)
 void LogWriterFile::stop_log(LogType type)
 {
 	lock();
-	_buffers[(int)type]._should_run = false;
+	_buffers[(int)type]._should_run.store(false);
 	unlock();
 	notify();
 }
@@ -307,7 +296,11 @@ int LogWriterFile::thread_start()
 	param.sched_priority = SCHED_PRIORITY_DEFAULT - 40;
 	(void)pthread_attr_setschedparam(&thr_attr, &param);
 
+#ifdef CONFIG_FS_LITTLEFS
+	pthread_attr_setstacksize(&thr_attr, PX4_STACK_ADJUSTED(1800));  /* littlefs needs more stack */
+#else
 	pthread_attr_setstacksize(&thr_attr, PX4_STACK_ADJUSTED(1170));
+#endif
 
 	int ret = pthread_create(&_thread, &thr_attr, &LogWriterFile::run_helper, this);
 	pthread_attr_destroy(&thr_attr);
@@ -320,7 +313,8 @@ void LogWriterFile::thread_stop()
 	// this will terminate the main loop of the writer thread
 	lock();
 	_exit_thread.store(true);
-	_buffers[0]._should_run = _buffers[1]._should_run = false;
+	_buffers[0]._should_run.store(false);
+	_buffers[1]._should_run.store(false);
 	unlock();
 
 	notify();
@@ -350,7 +344,7 @@ void LogWriterFile::run()
 			bool start = false;
 			pthread_mutex_lock(&_mtx);
 			pthread_cond_wait(&_cv, &_mtx);
-			start = _buffers[0]._should_run || _buffers[1]._should_run;
+			start = _buffers[0]._should_run.load() || _buffers[1]._should_run.load();
 			pthread_mutex_unlock(&_mtx);
 
 			if (start) {
@@ -397,10 +391,10 @@ void LogWriterFile::run()
 #if defined(PX4_CRYPTO)
 				// Split into min blocksize chunks, so it is good for encrypting in pieces
 				available = (available / _min_blocksize) * _min_blocksize;
-#endif
+#endif // PX4_CRYPTO
 
 				/* if sufficient data available or partial read or terminating, write data */
-				if (available >= min_available[i] || is_part || (!buffer._should_run && available > 0)) {
+				if (available >= min_available[i] || is_part || (!buffer._should_run.load() && available > 0)) {
 					pthread_mutex_unlock(&_mtx);
 
 #if defined(PX4_CRYPTO)
@@ -427,7 +421,7 @@ void LogWriterFile::run()
 						}
 					}
 
-#endif
+#endif // PX4_CRYPTO
 
 					int written = buffer.write_to_file(read_ptr, available, call_fsync);
 
@@ -445,7 +439,7 @@ void LogWriterFile::run()
 						/* subtract bytes written from number in buffer (count -= written) */
 						buffer.mark_read(written);
 
-						if (!buffer._should_run && written == static_cast<int>(available) && !is_part) {
+						if (!buffer._should_run.load() && written == static_cast<int>(available) && !is_part) {
 							/* Stop only when all data written */
 							pthread_mutex_unlock(&_mtx);
 							buffer.close_file();
@@ -456,19 +450,19 @@ void LogWriterFile::run()
 					} else {
 						PX4_ERR("write failed (%i)", errno);
 						buffer._had_write_error.store(true);
-						buffer._should_run = false;
+						buffer._should_run.store(false);
 						pthread_mutex_unlock(&_mtx);
 						buffer.close_file();
 						pthread_mutex_lock(&_mtx);
 						buffer.reset();
 					}
 
-				} else if (call_fsync && buffer._should_run) {
+				} else if (call_fsync && buffer._should_run.load()) {
 					pthread_mutex_unlock(&_mtx);
 					buffer.fsync();
 					pthread_mutex_lock(&_mtx);
 
-				} else if (available == 0 && !buffer._should_run) {
+				} else if (available == 0 && !buffer._should_run.load()) {
 					pthread_mutex_unlock(&_mtx);
 					buffer.close_file();
 					pthread_mutex_lock(&_mtx);
@@ -488,7 +482,7 @@ void LogWriterFile::run()
 				/* close the crypto session */
 
 				_crypto.close();
-#endif
+#endif // PX4_CRYPTO
 
 				break;
 			}
@@ -499,7 +493,7 @@ void LogWriterFile::run()
 			 * not an issue because notify() is called regularly.
 			 * If the logger was switched off in the meantime, do not wait for data, instead run this loop
 			 * once more to write remaining data and close the file. */
-			if (_buffers[0]._should_run || _buffers[1]._should_run) {
+			if (_buffers[0]._should_run.load() || _buffers[1]._should_run.load()) {
 				pthread_cond_wait(&_cv, &_mtx);
 			}
 		}
@@ -590,9 +584,12 @@ const char *log_type_str(LogType type)
 	return "unknown";
 }
 
-LogWriterFile::LogFileBuffer::LogFileBuffer(size_t log_buffer_size, perf_counter_t perf_write,
-		perf_counter_t perf_fsync)
-	: _buffer_size(log_buffer_size), _perf_write(perf_write), _perf_fsync(perf_fsync)
+LogWriterFile::LogFileBuffer::LogFileBuffer(size_t log_buffer_desired_size, size_t log_buffer_min_size,
+		perf_counter_t perf_write, perf_counter_t perf_fsync) :
+	_buffer_size(log_buffer_desired_size),
+	_buffer_size_min(log_buffer_min_size),
+	_perf_write(perf_write),
+	_perf_fsync(perf_fsync)
 {
 }
 
@@ -660,6 +657,25 @@ bool LogWriterFile::LogFileBuffer::start_log(const char *filename)
 	}
 
 	if (_buffer == nullptr) {
+		_buffer_size = math::max(_buffer_size, _buffer_size_min);
+
+#if defined(__PX4_NUTTX)
+		struct mallinfo alloc_info = mallinfo();
+
+		// reduced to largest available free chunk, but leave at least 1 kB available
+		static constexpr ssize_t one_kb = 1024;
+		const ssize_t reduced_buffer_size = math::max((alloc_info.mxordblk - one_kb) / one_kb * one_kb,
+						    (ssize_t)_buffer_size_min);
+
+		if ((reduced_buffer_size > 0) && ((ssize_t)_buffer_size > reduced_buffer_size)) {
+			PX4_WARN("requested buffer size %zuB limited to available %zdB (available plus 1 kB margin)",
+				 _buffer_size, reduced_buffer_size);
+
+			_buffer_size = reduced_buffer_size;
+		}
+
+#endif // __PX4_NUTTX
+
 		_buffer = (uint8_t *) px4_cache_aligned_alloc(_buffer_size);
 
 		if (_buffer == nullptr) {
@@ -673,9 +689,9 @@ bool LogWriterFile::LogFileBuffer::start_log(const char *filename)
 	// Clear buffer and counters
 	_head = 0;
 	_count = 0;
-	_total_written = 0;
+	_total_written.store(0);
 
-	_should_run = true;
+	_should_run.store(true);
 
 	return true;
 }
@@ -709,7 +725,7 @@ void LogWriterFile::LogFileBuffer::close_file()
 			PX4_WARN("closing log file failed (%i)", errno);
 
 		} else {
-			PX4_INFO("closed logfile, bytes written: %zu", _total_written);
+			PX4_INFO("closed logfile, bytes written: %zu", _total_written.load());
 		}
 	}
 }
@@ -718,6 +734,7 @@ void LogWriterFile::LogFileBuffer::reset()
 {
 	_head = 0;
 	_count = 0;
+	_total_written.store(0);
 	_fd = -1;
 }
 

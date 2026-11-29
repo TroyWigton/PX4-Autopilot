@@ -5,20 +5,15 @@ parameters:
       definitions:
 
         # Gripper configuration
-        PD_GRIPPER_EN:
-            description:
-                short: Enable Gripper actuation in Payload Deliverer
-            type: boolean
-            default: 0
-            reboot_required: true
-
         PD_GRIPPER_TYPE:
             description:
-                short: Type of Gripper (Servo, etc.)
+                short: Gripper control type
+                long: |
+                  Selects the types of control actions the gripper accepts.
             type: enum
             values:
                 -1: Undefined
-                0: Servo
+                0: Binary Grab/Release
             min: -1
             max: 0
             default: 0
@@ -34,4 +29,4 @@ parameters:
             type: float
             unit: s
             min: 0
-            default: 3
+            default: 1

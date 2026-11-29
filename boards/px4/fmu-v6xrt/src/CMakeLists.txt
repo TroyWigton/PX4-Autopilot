@@ -30,13 +30,12 @@
 # POSSIBILITY OF SUCH DAMAGE.
 #
 ############################################################################
-if("${PX4_BOARD_LABEL}" STREQUAL  "bootloader")
+if("${PX4_BOARD_LABEL}" MATCHES "^bootloader")
 	add_compile_definitions(BOOTLOADER)
 	add_library(drivers_board
 		bootloader_main.c
 		init.c
 		usb.c
-		imxrt_romapi.c
 		imxrt_flexspi_nor_boot.c
 		imxrt_flexspi_nor_flash.c
 		imxrt_clockconfig.c
@@ -48,6 +47,7 @@ if("${PX4_BOARD_LABEL}" STREQUAL  "bootloader")
 			nuttx_drivers # sdio
 			px4_layer #gpio
 			arch_io_pins # iotimer
+			arch_board_romapi
 			bootloader
 	)
 	target_include_directories(drivers_board PRIVATE ${PX4_SOURCE_DIR}/platforms/nuttx/src/bootloader/common)
@@ -66,23 +66,27 @@ else()
 		i2c.cpp
 		init.c
 		led.c
-		manifest.c
 		mtd.cpp
 		sdhc.c
 		spi.cpp
 		timer_config.cpp
 		usb.c
-		imxrt_romapi.c
 		imxrt_flexspi_fram.c
 		imxrt_flexspi_nor_boot.c
 		imxrt_flexspi_nor_flash.c
 		imxrt_clockconfig.c
+		imxrt_ocram_initialize.c
 		${SRCS}
 	)
+
+	# Force compiler not to use builtin functions (like memcpy) or the FPU, not enabled yet,
+	# to optimize for loops in init.c (imxrt_ocram_initialize)
+	set_source_files_properties(imxrt_ocram_initialize.c PROPERTIES COMPILE_FLAGS "-fno-builtin -mgeneral-regs-only")
 
 	target_link_libraries(drivers_board
 		PRIVATE
 			arch_board_hw_info
+			arch_board_romapi
 			arch_spi
 			drivers__led # drv_led_start
 			nuttx_arch # sdio

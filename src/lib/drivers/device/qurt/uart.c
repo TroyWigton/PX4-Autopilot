@@ -25,19 +25,32 @@ void configure_uart_callbacks(open_uart_func_t open_func,
 	}
 }
 
-int qurt_uart_open(const char *dev, speed_t speed)
+int qurt_uart_get_port(const char *dev)
 {
-	if (_callbacks_configured) {
+	if (dev != NULL) {
 		// Convert device string into a uart port number
 		char *endptr = NULL;
-		uint8_t port_number = (uint8_t) strtol(dev, &endptr, 10);
+		int port_number = strtol(dev, &endptr, 10);
 
 		if ((port_number == 0) && (endptr == dev)) {
 			PX4_ERR("Could not convert %s into a valid uart port number", dev);
 			return -1;
-		}
 
-		return _open_uart(port_number, speed);
+		} else {
+			return port_number;
+		}
+	}
+
+	return -1;
+}
+
+int qurt_uart_open(const char *dev, speed_t speed)
+{
+	int port_number = qurt_uart_get_port(dev);
+
+	if (_callbacks_configured && (port_number >= 0)) {
+
+		return _open_uart((uint8_t) port_number, speed);
 
 	} else {
 		PX4_ERR("Cannot open uart until callbacks have been configured");
@@ -54,7 +67,7 @@ int qurt_uart_write(int fd, const char *buf, size_t len)
 	}
 
 	if (buf == NULL) {
-		PX4_ERR("NULL buffer pointer in %s", fd, __FUNCTION__);
+		PX4_ERR("NULL buffer pointer for fd %d in %s", fd, __FUNCTION__);
 		return -1;
 	}
 
@@ -81,7 +94,7 @@ int qurt_uart_read(int fd, char *buf, size_t len, uint32_t timeout_us)
 	}
 
 	if (buf == NULL) {
-		PX4_ERR("NULL buffer pointer in %s", fd, __FUNCTION__);
+		PX4_ERR("NULL buffer pointer for fd %d in %s", fd, __FUNCTION__);
 		return -1;
 	}
 

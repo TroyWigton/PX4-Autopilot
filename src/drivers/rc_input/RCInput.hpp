@@ -67,9 +67,11 @@
 # include <systemlib/ppm_decode.h>
 #endif
 
-class RCInput : public ModuleBase<RCInput>, public ModuleParams, public px4::ScheduledWorkItem
+class RCInput : public ModuleBase, public ModuleParams, public px4::ScheduledWorkItem
 {
 public:
+
+	static Descriptor desc;
 
 	RCInput(const char *device);
 	virtual ~RCInput();
@@ -95,8 +97,8 @@ private:
 		RC_SCAN_PPM  = 1,
 		RC_SCAN_SBUS = 2,
 		RC_SCAN_DSM  = 3,
-		RC_SCAN_ST24 = 5,
 		RC_SCAN_SUMD = 4,
+		RC_SCAN_ST24 = 5,
 		RC_SCAN_CRSF = 6,
 		RC_SCAN_GHST = 7,
 	} _rc_scan_state{RC_SCAN_SBUS};
@@ -106,8 +108,8 @@ private:
 		"PPM",
 		"SBUS",
 		"DSM",
-		"ST24",
 		"SUMD",
+		"ST24",
 		"CRSF",
 		"GHST"
 	};
@@ -118,14 +120,15 @@ private:
 	bool bind_spektrum(int arg = DSMX8_BIND_PULSES) const;
 #endif // SPEKTRUM_POWER
 
-	void fill_rc_in(uint16_t raw_rc_count_local,
-			uint16_t raw_rc_values_local[input_rc_s::RC_INPUT_MAX_CHANNELS],
-			hrt_abstime now, bool frame_drop, bool failsafe,
-			unsigned frame_drops, int rssi);
+	int32_t fill_rc_in(uint16_t raw_rc_count_local,
+			   uint16_t raw_rc_values_local[input_rc_s::RC_INPUT_MAX_CHANNELS],
+			   hrt_abstime now, bool frame_drop, bool failsafe,
+			   unsigned frame_drops, int rssi);
 
 	void set_rc_scan_state(RC_SCAN _rc_scan_state);
 
 	void rc_io_invert(bool invert);
+	void swap_rx_tx(void);
 
 	input_rc_s _input_rc{};
 	hrt_abstime _rc_scan_begin{0};

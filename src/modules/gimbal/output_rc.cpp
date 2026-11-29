@@ -34,11 +34,11 @@
 
 #include "output_rc.h"
 
+#include <string.h>
 #include <uORB/topics/gimbal_controls.h>
 #include <px4_platform_common/defines.h>
 #include <matrix/matrix/math.hpp>
-
-using math::constrain;
+#include <mixer_module/output_functions.hpp>
 
 namespace gimbal
 {
@@ -46,46 +46,195 @@ namespace gimbal
 OutputRC::OutputRC(const Parameters &parameters)
 	: OutputBase(parameters)
 {
+	_check_gimbal_output_functions_assigned();
 }
 
 void OutputRC::update(const ControlData &control_data, bool new_setpoints, uint8_t &gimbal_device_id)
 {
+	hrt_abstime now = hrt_absolute_time();
+
 	if (new_setpoints) {
 		_set_angle_setpoints(control_data);
 	}
 
 	_handle_position_update(control_data);
 
-	hrt_abstime t = hrt_absolute_time();
-	_calculate_angle_output(t);
+	_calculate_angle_output(now);
 
-	_stream_device_attitude_status();
+	// Without any gimbal output function assigned to a channel there is no gimbal,
+	// so we should not act as a gimbal device (and hence not advertise a gimbal manager).
+	if (_gimbal_output_functions_assigned) {
+		_stream_device_attitude_status();
 
-	// If the output is RC, then it means we are also the gimbal device. gimbal_device_id = (uint8_t)_parameters.mnt_mav_compid_v1;
+		// A MAVLink v2 output takes the first gimbal_device_information it receives as its device.
+		if (_parameters.mnt_mode_out != MNT_MODE_OUT_MAVLINK_V2 && _parameters.mnt_mode_out2 != MNT_MODE_OUT_MAVLINK_V2) {
+			_publish_device_information();
+		}
+	}
+
+	// If the output is RC, then we signal this by referring to compid 1.
+	gimbal_device_id = _gimbal_output_functions_assigned ? 1 : 0;
 
 	// _angle_outputs are in radians, gimbal_controls are in [-1, 1]
 	gimbal_controls_s gimbal_controls{};
-	gimbal_controls.control[gimbal_controls_s::INDEX_ROLL] = constrain(
-				(_angle_outputs[0] + math::radians(_parameters.mnt_off_roll)) *
-				(1.0f / (math::radians(_parameters.mnt_range_roll / 2.0f))),
-				-1.f, 1.f);
-	gimbal_controls.control[gimbal_controls_s::INDEX_PITCH] = constrain(
-				(_angle_outputs[1] + math::radians(_parameters.mnt_off_pitch)) *
-				(1.0f / (math::radians(_parameters.mnt_range_pitch / 2.0f))),
-				-1.f, 1.f);
-	gimbal_controls.control[gimbal_controls_s::INDEX_YAW] = constrain(
-				(_angle_outputs[2] + math::radians(_parameters.mnt_off_yaw)) *
-				(1.0f / (math::radians(_parameters.mnt_range_yaw / 2.0f))),
-				-1.f, 1.f);
+	gimbal_controls.control[gimbal_controls_s::INDEX_ROLL] = anglesMappedToOutput(gimbal_controls_s::INDEX_ROLL);
+	gimbal_controls.control[gimbal_controls_s::INDEX_PITCH] = anglesMappedToOutput(gimbal_controls_s::INDEX_PITCH);
+	gimbal_controls.control[gimbal_controls_s::INDEX_YAW] = anglesMappedToOutput(gimbal_controls_s::INDEX_YAW);
 	gimbal_controls.timestamp = hrt_absolute_time();
 	_gimbal_controls_pub.publish(gimbal_controls);
 
-	_last_update = t;
+	_last_update = now;
+}
+
+void OutputRC::_check_gimbal_output_functions_assigned()
+{
+	_gimbal_output_functions_assigned = false;
+
+	for (int i = 0; i < 3; ++i) {
+		_axis_actuated[i] = false;
+	}
+
+	for (unsigned i = 0; i < param_count(); ++i) {
+		const param_t param = param_for_index(i);
+
+		// Match the output function params of all output drivers, e.g. PWM_MAIN_FUNC1.
+		const char *suffix = strstr(param_name(param), "_FUNC");
+
+		if (suffix == nullptr || suffix[5] == '\0') {
+			continue;
+		}
+
+		bool digits_only = true;
+
+		for (const char *c = suffix + 5; *c != '\0'; ++c) {
+			if (*c < '0' || *c > '9') {
+				digits_only = false;
+				break;
+			}
+		}
+
+		if (!digits_only) {
+			continue;
+		}
+
+		int32_t function;
+
+		if (param_type(param) != PARAM_TYPE_INT32 || param_get(param, &function) != PX4_OK) {
+			continue;
+		}
+
+		if (function >= (int32_t)OutputFunction::Gimbal_Roll && function <= (int32_t)OutputFunction::Gimbal_Yaw) {
+			_gimbal_output_functions_assigned = true;
+			_axis_actuated[function - (int32_t)OutputFunction::Gimbal_Roll] = true;
+		}
+	}
+
+	// gimbal_controls may still be consumed without an output function, so keep driving every axis.
+	if (!_gimbal_output_functions_assigned) {
+		for (int i = 0; i < 3; ++i) {
+			_axis_actuated[i] = true;
+		}
+	}
+}
+
+void OutputRC::_publish_device_information()
+{
+	// Acting as the gimbal device, answer GIMBAL_DEVICE_INFORMATION requests like a MAVLink gimbal would.
+	// Called every gimbal loop; publish only when the limits change to avoid republishing static data.
+	const float roll_max = math::radians(_parameters.mnt_range_roll * 0.5f);
+	const float pitch_min = math::radians(_parameters.mnt_min_pitch);
+	const float pitch_max = math::radians(_parameters.mnt_max_pitch);
+	const float yaw_max = math::radians(_parameters.mnt_range_yaw * 0.5f);
+
+	if (_device_information.timestamp != 0
+	    && matrix::isEqualF(roll_max, _device_information.roll_max)
+	    && matrix::isEqualF(pitch_min, _device_information.pitch_min)
+	    && matrix::isEqualF(pitch_max, _device_information.pitch_max)
+	    && matrix::isEqualF(yaw_max, _device_information.yaw_max)) {
+		return;
+	}
+
+	gimbal_device_information_s &info = _device_information;
+	info = {};
+	strncpy((char *)info.vendor_name, "PX4", sizeof(info.vendor_name) - 1);
+	strncpy((char *)info.model_name, "AUX output gimbal", sizeof(info.model_name) - 1);
+
+	info.cap_flags = gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_NEUTRAL;
+
+	if (_axis_actuated[0]) {
+		info.cap_flags |= gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_ROLL_AXIS
+				  | gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_ROLL_LOCK;
+	}
+
+	if (_axis_actuated[1]) {
+		info.cap_flags |= gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_PITCH_AXIS
+				  | gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_PITCH_LOCK;
+	}
+
+	if (_axis_actuated[2]) {
+		info.cap_flags |= gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_YAW_AXIS
+				  | gimbal_device_information_s::GIMBAL_DEVICE_CAP_FLAGS_HAS_YAW_LOCK;
+	}
+
+	info.roll_min = -roll_max;
+	info.roll_max = roll_max;
+	info.pitch_min = pitch_min;
+	info.pitch_max = pitch_max;
+	info.yaw_min = -yaw_max;
+	info.yaw_max = yaw_max;
+	info.gimbal_device_id = 1;
+	info.timestamp = hrt_absolute_time();
+	_device_information_pub.publish(info);
+}
+
+float OutputRC::anglesMappedToOutput(const uint8_t index)
+{
+
+	float value = 0.f;
+	float min_value = 0.f;
+	float max_value = 0.f;
+
+	switch (index) {
+	case gimbal_controls_s::INDEX_ROLL: {
+			value = _angle_outputs[0];
+			max_value = math::radians(_parameters.mnt_range_roll) * 0.5f;
+			min_value = -math::radians(_parameters.mnt_range_roll) * 0.5f;
+			break;
+		}
+
+	case gimbal_controls_s::INDEX_PITCH: {
+			value = _angle_outputs[1];
+			max_value = math::radians(_parameters.mnt_max_pitch);
+			min_value = math::radians(_parameters.mnt_min_pitch);
+			break;
+		}
+
+	case gimbal_controls_s::INDEX_YAW: {
+			value = _angle_outputs[2];
+			max_value = math::radians(_parameters.mnt_range_yaw) * 0.5f;
+			min_value = -math::radians(_parameters.mnt_range_yaw) * 0.5f;
+			break;
+		}
+
+	default: {
+			PX4_WARN("INDEX does not exist");
+			break;
+		}
+	}
+
+	if (value >= FLT_EPSILON) {
+		return math::interpolate(value, 0.f, max_value, 0.f, 1.f);
+
+	} else {
+		return math::interpolate(value, min_value, 0.f, -1.f, 0.f);
+	}
 }
 
 void OutputRC::print_status() const
 {
 	PX4_INFO("Output: AUX");
+	PX4_INFO_RAW("  gimbal output function assigned: %s\n",
+		     _gimbal_output_functions_assigned ? "yes (acting as gimbal device)" : "no (not acting as gimbal device)");
 }
 
 void OutputRC::_stream_device_attitude_status()
@@ -94,16 +243,61 @@ void OutputRC::_stream_device_attitude_status()
 	attitude_status.timestamp = hrt_absolute_time();
 	attitude_status.target_system = 0;
 	attitude_status.target_component = 0;
-	attitude_status.device_flags = gimbal_device_attitude_status_s::DEVICE_FLAGS_NEUTRAL |
-				       gimbal_device_attitude_status_s::DEVICE_FLAGS_ROLL_LOCK |
-				       gimbal_device_attitude_status_s::DEVICE_FLAGS_PITCH_LOCK |
-				       gimbal_device_attitude_status_s::DEVICE_FLAGS_YAW_LOCK;
+	attitude_status.device_flags = 0;
 
-	matrix::Eulerf euler(_angle_outputs[0], _angle_outputs[1], _angle_outputs[2]);
-	matrix::Quatf q(euler);
+	matrix::Quatf q;
+
+	switch (_parameters.mnt_do_stab) {
+	case MntDoStabilize::DISABLED: {
+			attitude_status.device_flags |= gimbal_device_attitude_status_s::DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME;
+			q = matrix::Quatf(matrix::Eulerf(_angle_outputs[0], _angle_outputs[1], _angle_outputs[2]));
+			break;
+		}
+
+	case MntDoStabilize::PITCH_LOCK: {
+			// Report device attitude in relative frame as external apps are dependent
+			attitude_status.device_flags |= gimbal_device_attitude_status_s::DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME;
+			matrix::AxisAnglef angle_axis(matrix::Vector3f(0.f, 1.f, 0.f), _angle_outputs[1]);
+			q = matrix::Quaternionf(angle_axis);
+			break;
+		}
+
+	case MntDoStabilize::YAW_LOCK:
+	case MntDoStabilize::ALL_AXES:
+	default: {
+			if (_absolute_angle[0]) {
+				attitude_status.device_flags |= gimbal_device_attitude_status_s::DEVICE_FLAGS_ROLL_LOCK;
+			}
+
+			if (_absolute_angle[1]) {
+				attitude_status.device_flags |= gimbal_device_attitude_status_s::DEVICE_FLAGS_PITCH_LOCK;
+			}
+
+			if (_absolute_angle[2]) {
+				attitude_status.device_flags |= gimbal_device_attitude_status_s::DEVICE_FLAGS_YAW_LOCK;
+				// absolute frame
+				q = matrix::Quaternionf(_last_valid_setpoint);
+
+			} else {
+				attitude_status.device_flags |= gimbal_device_attitude_status_s::DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME;
+				// yaw vehicle frame
+				q = matrix::Quaternionf(_last_valid_setpoint);
+			}
+
+
+			break;
+		}
+	}
+
+
+
 	q.copyTo(attitude_status.q);
 
 	attitude_status.failure_flags = 0;
+
+	// If the output is RC, then we signal this by referring to compid 1.
+	attitude_status.gimbal_device_id = 1;
+
 	_attitude_status_pub.publish(attitude_status);
 }
 

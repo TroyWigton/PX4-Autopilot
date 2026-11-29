@@ -34,7 +34,7 @@
  * @file mission_block.h
  *
  * Base class for Mission class and special flight modes like
- * RTL, Land, Loiter, Takeoff, Geofence, etc.
+ * Return, Land, Loiter, Takeoff, Geofence, etc.
  *
  * @author Julian Oes <julian@oes.ch>
  */
@@ -64,20 +64,13 @@ public:
 	/**
 	 * Constructor
 	 */
-	MissionBlock(Navigator *navigator);
+	MissionBlock(Navigator *navigator, uint8_t navigator_state_id);
 	virtual ~MissionBlock() = default;
 
 	MissionBlock(const MissionBlock &) = delete;
 	MissionBlock &operator=(const MissionBlock &) = delete;
 
 	void initialize() override;
-
-	/**
-	 * Check if the mission item contains a navigation position
-	 *
-	 * @return false if the mission item does not contain a valid position
-	 */
-	static bool item_contains_position(const mission_item_s &item);
 
 	/**
 	 * Returns true if the mission item is not an instant action, but has a delay / timeout
@@ -108,30 +101,11 @@ public:
 	static bool item_contains_marker(const mission_item_s &item);
 
 	/**
-	 * @brief Set the payload deployment successful flag object
+	 * Set the item_has_timeout() command timeout
 	 *
-	 * Function is accessed in Navigator (navigator_main.cpp) to flag when a successful
-	 * payload deployment ack command has been received. Which in turn allows the mission item
-	 * to continue to the next in the 'is_mission_item_reached_or_completed' function below
+	 * @param timeout Timeout in seconds
 	 */
-	void set_payload_depolyment_successful_flag(bool payload_deploy_result)
-	{
-		_payload_deploy_ack_successful = payload_deploy_result;
-	}
-
-	/**
-	 * @brief Set the payload deployment timeout
-	 *
-	 * Accessed in Navigator to set the appropriate timeout to wait for while waiting for a successful
-	 * payload delivery acknowledgement. If the payload deployment takes longer than timeout, mission will
-	 * continue into the next item automatically.
-	 *
-	 * @param timeout_s Timeout in seconds
-	 */
-	void set_payload_deployment_timeout(const float timeout_s)
-	{
-		_payload_deploy_timeout_s = timeout_s;
-	}
+	void set_command_timeout(const float timeout) { _command_timeout = timeout; }
 
 	/**
 	 * Copies position from setpoint if valid, otherwise copies current position
@@ -145,7 +119,14 @@ public:
 	void set_align_mission_item(struct mission_item_s *const mission_item,
 				    const struct mission_item_s *const mission_item_next) const;
 
+	void updateFailsafeChecks() override;
+
 protected:
+#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+	/** Steer the current takeoff setpoint onto the landing target when precision takeoff is enabled */
+	void update_precision_takeoff(const hrt_abstime now);
+#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+
 	/**
 	 * @brief heading mode for setting navigation items
 	 *
@@ -178,12 +159,18 @@ protected:
 	 */
 	bool mission_item_to_position_setpoint(const mission_item_s &item, position_setpoint_s *sp);
 
-	void setLoiterItemFromCurrentPositionSetpoint(struct mission_item_s *item);
+	void setLoiterItemFromCurrentPositionSetpoint(struct mission_item_s &item, const position_setpoint_s &reference_setpoint);
 
-	void setLoiterItemFromCurrentPosition(struct mission_item_s *item);
-	void setLoiterItemFromCurrentPositionWithBreaking(struct mission_item_s *item);
+	void setLoiterItemFromCurrentPosition(struct mission_item_s &item);
+	void setLoiterItemFromCurrentPositionWithBraking(struct mission_item_s *item);
+	void setLoiterFromLastLink(struct mission_item_s *item);
 
 	void setLoiterItemCommonFields(struct mission_item_s *item);
+
+	/**
+	 * Publish a setpoint that holds a course (ground track) at an altitude, without a position target
+	 */
+	void publishCourseHoldSetpoint(float course_rad, float altitude_amsl);
 
 	/**
 	 * Set a takeoff mission item
@@ -205,20 +192,17 @@ protected:
 	 */
 	void set_vtol_transition_item(struct mission_item_s *item, const uint8_t new_mode);
 
-	void setLoiterToAltMissionItem(mission_item_s &item, const DestinationPosition &dest, float loiter_radius,
-				       HeadingMode heading_mode) const;
+	void setLoiterToAltMissionItem(mission_item_s &item, const PositionYawSetpoint &pos_yaw_sp, float loiter_radius) const;
 
-	void setLoiterHoldMissionItem(mission_item_s &item, const DestinationPosition &dest, float loiter_time,
-				      float loiter_radius, HeadingMode heading_mode) const;
+	void setLoiterHoldMissionItem(mission_item_s &item, const PositionYawSetpoint &pos_yaw_sp, float loiter_time,
+				      float loiter_radius) const;
 
-	void setMoveToPositionMissionItem(mission_item_s &item, const DestinationPosition &dest,
-					  HeadingMode heading_mode) const;
+	void setMoveToPositionMissionItem(mission_item_s &item, const PositionYawSetpoint &pos_yaw_sp) const;
 
-	void setLandMissionItem(mission_item_s &item, const DestinationPosition &dest, HeadingMode heading_mode) const;
-
-	float setYawFromHeadingMode(const DestinationPosition &dest, HeadingMode heading_mode) const;
+	void setLandMissionItem(mission_item_s &item, const PositionYawSetpoint &pos_yaw_sp) const;
 
 	void startPrecLand(uint16_t land_precision);
+	void updateAltToAvoidTerrainCollisionAndRepublishTriplet(const mission_item_s &mission_item);
 
 	/**
 	 * @brief Issue a command for mission items with a nav_cmd that specifies an action
@@ -234,6 +218,8 @@ protected:
 	 */
 	void issue_command(const mission_item_s &item);
 
+	static void send_front_transition_skipped();
+
 	/**
 	 * [s] Get the time to stay that's specified in the mission item
 	 */
@@ -247,9 +233,12 @@ protected:
 	bool _waypoint_yaw_reached{false};
 
 	hrt_abstime _time_wp_reached{0};
+	hrt_abstime _time_item_started{0}; ///< first reached check of the current item, i.e. when its heading got commanded
 
-	/* Payload Deploy internal states are used by two NAV_CMDs: DO_WINCH and DO_GRIPPER */
-	bool _payload_deploy_ack_successful{false};	// Flag to keep track of whether we received an acknowledgement for a successful payload deployment
-	hrt_abstime _payload_deployed_time{0};		// Last payload deployment start time to handle timeouts
-	float _payload_deploy_timeout_s{0.0f};		// Timeout for payload deployment in Mission class, to prevent endless loop if successful deployment ack is never received
+	// Mission items that have a timeout to allow the payload e.g. gripper, winch, gimbal executing the command see item_has_timeout()
+	hrt_abstime _timestamp_command_timeout{0}; ///< Timestamp when the current item_has_timeout() command was started
+	float _command_timeout{0.f}; ///< Time in seconds any item_has_timeout() command should be waited for before continuing the mission
+
+private:
+	void updateMaxHaglFailsafe();
 };

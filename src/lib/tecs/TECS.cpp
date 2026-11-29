@@ -42,29 +42,32 @@
 
 #include <px4_platform_common/defines.h>
 
-#include "matrix/Matrix.hpp"
-#include "matrix/Vector2.hpp"
-
 using math::constrain;
 using math::max;
 using math::min;
-using namespace time_literals;
 
-static inline constexpr bool TIMESTAMP_VALID(float dt) { return (PX4_ISFINITE(dt) && dt > FLT_EPSILON);}
+static constexpr bool isValidTimeStep(float dt) { return (PX4_ISFINITE(dt) && dt > FLT_EPSILON);}
+static constexpr bool fastDescendFullyEngaged(float fast_descend) { return 1.f - fast_descend < FLT_EPSILON; }
 
-void TECSAirspeedFilter::initialize(const float equivalent_airspeed)
+void TECSAirspeedFilter::initialize(const float equivalent_airspeed, const float equivalent_airspeed_trim,
+				    const bool airspeed_sensor_available)
 {
-	_airspeed_state.speed = equivalent_airspeed;
-	_airspeed_state.speed_rate = 0.0f;
+	if (airspeed_sensor_available && PX4_ISFINITE(equivalent_airspeed)) {
+		_airspeed_state.speed = equivalent_airspeed;
+
+	} else {
+		_airspeed_state.speed = equivalent_airspeed_trim;
+	}
+
+	_airspeed_state.speed_rate = 0.f;
 }
 
 void TECSAirspeedFilter::update(const float dt, const Input &input, const Param &param,
 				const bool airspeed_sensor_available)
 {
 	// Input checking
-	if (!TIMESTAMP_VALID(dt)) {
+	if (!isValidTimeStep(dt)) {
 		// Do not update the states.
-		PX4_WARN("Time intervall is not valid.");
 		return;
 	}
 
@@ -96,31 +99,18 @@ void TECSAirspeedFilter::update(const float dt, const Input &input, const Param 
 	new_state_predicted(0) = _airspeed_state.speed + dt * _airspeed_state.speed_rate;
 	new_state_predicted(1) = _airspeed_state.speed_rate;
 
-	const float airspeed_noise_inv{1.0f / param.airspeed_measurement_std_dev};
-	const float airspeed_rate_noise_inv{1.0f / param.airspeed_rate_measurement_std_dev};
-	const float airspeed_rate_noise_inv_squared_process_noise{airspeed_rate_noise_inv *airspeed_rate_noise_inv * param.airspeed_rate_noise_std_dev};
-	const float denom{airspeed_noise_inv + airspeed_rate_noise_inv_squared_process_noise};
-	const float common_nom{std::sqrt(param.airspeed_rate_noise_std_dev * (2.0f * airspeed_noise_inv + airspeed_rate_noise_inv_squared_process_noise))};
-
-	matrix::Matrix<float, 2, 2> kalman_gain;
-	kalman_gain(0, 0) = airspeed_noise_inv * common_nom / denom;
-	kalman_gain(0, 1) = airspeed_rate_noise_inv_squared_process_noise / denom;
-	kalman_gain(1, 0) = airspeed_noise_inv * airspeed_noise_inv * param.airspeed_rate_noise_std_dev / denom;
-	kalman_gain(1, 1) = airspeed_rate_noise_inv_squared_process_noise * common_nom / denom;
-
 	const matrix::Vector2f innovation{(airspeed - new_state_predicted(0)), (airspeed_derivative - new_state_predicted(1))};
+
 	matrix::Vector2f new_state;
-	new_state = new_state_predicted + dt * (kalman_gain * (innovation));
+	new_state(0) = new_state_predicted(0) + dt * (kKg00 * innovation(0) + kKg01 * innovation(1));
+	new_state(1) = new_state_predicted(1) + dt * (kKg10 * innovation(0) + kKg11 * innovation(1));
 
 	// Clip airspeed at zero
 	if (new_state(0) < FLT_EPSILON) {
 		new_state(0) = 0.0f;
 		// calculate input that would result in zero speed.
-		const float desired_airspeed_innovation = (-new_state_predicted(0) / dt - kalman_gain(0,
-				1) * innovation(1)) / kalman_gain(0,
-						0);
-		new_state(1) = new_state_predicted(1) + dt * (kalman_gain(1, 0) * desired_airspeed_innovation + kalman_gain(1,
-				1) * innovation(1));
+		const float desired_airspeed_innovation = (-new_state_predicted(0) / dt - kKg01 * innovation(1)) / kKg00;
+		new_state(1) = new_state_predicted(1) + dt * (kKg10 * desired_airspeed_innovation + kKg11 * innovation(1));
 	}
 
 	// Update states
@@ -137,24 +127,23 @@ void TECSAltitudeReferenceModel::update(const float dt, const AltitudeReferenceS
 					float height_rate, const Param &param)
 {
 	// Input checks
-	if (!TIMESTAMP_VALID(dt)) {
+	if (!isValidTimeStep(dt)) {
 		// Do not update the states.
-		PX4_WARN("Time intervall is not valid.");
 		return;
 	}
 
 	const float current_alt = PX4_ISFINITE(altitude) ? altitude : 0.f;
 
-	_velocity_control_traj_generator.setMaxJerk(param.jerk_max);
+	_velocity_control_traj_generator.setMaxJerk(JERK_MAX);
 	_velocity_control_traj_generator.setMaxAccelUp(param.vert_accel_limit);
 	_velocity_control_traj_generator.setMaxAccelDown(param.vert_accel_limit);
 	_velocity_control_traj_generator.setMaxVelUp(param.max_sink_rate); // different convention for FW than for MC
 	_velocity_control_traj_generator.setMaxVelDown(param.max_climb_rate); // different convention for FW than for MC
 
 	// Altitude setpoint reference
-	_alt_control_traj_generator.setMaxJerk(param.jerk_max);
+	_alt_control_traj_generator.setMaxJerk(JERK_MAX);
 	_alt_control_traj_generator.setMaxAccel(param.vert_accel_limit);
-	_alt_control_traj_generator.setMaxVel(fmax(param.max_climb_rate, param.max_sink_rate));
+	_alt_control_traj_generator.setMaxVel(fmaxf(param.max_climb_rate, param.max_sink_rate));
 
 	// XXX: this is a bit risky.. .alt_rate here could be NAN (by interface design) - and is only ok to input to the
 	// setVelSpFeedback() method because it calls the reset in the logic below when it is NAN.
@@ -165,7 +154,12 @@ void TECSAltitudeReferenceModel::update(const float dt, const AltitudeReferenceS
 	bool control_altitude = true;
 	float altitude_setpoint = setpoint.alt;
 
-	if (PX4_ISFINITE(setpoint.alt_rate)) {
+	if (!PX4_ISFINITE(setpoint.alt) && !PX4_ISFINITE(setpoint.alt_rate)) {
+		// neither altitude nor altitude rate is set - reset to current altitude
+		_velocity_control_traj_generator.reset(0.f, 0, current_alt);
+		altitude_setpoint = current_alt;
+
+	} else if (PX4_ISFINITE(setpoint.alt_rate)) {
 		// input is height rate (not altitude)
 		_velocity_control_traj_generator.setCurrentPositionEstimate(current_alt);
 		_velocity_control_traj_generator.update(dt, setpoint.alt_rate);
@@ -173,6 +167,7 @@ void TECSAltitudeReferenceModel::update(const float dt, const AltitudeReferenceS
 		control_altitude = PX4_ISFINITE(altitude_setpoint); // returns true if altitude is locked
 
 	} else {
+		// input is altitude
 		_velocity_control_traj_generator.reset(0, height_rate, altitude_setpoint);
 	}
 
@@ -184,7 +179,7 @@ void TECSAltitudeReferenceModel::update(const float dt, const AltitudeReferenceS
 
 		float height_rate_target = math::signNoZero<float>(delta_trajectory_to_target_m) *
 					   math::trajectory::computeMaxSpeedFromDistance(
-						   param.jerk_max, param.vert_accel_limit, fabsf(delta_trajectory_to_target_m), 0.f);
+						   JERK_MAX, param.vert_accel_limit, fabsf(delta_trajectory_to_target_m), 0.f);
 
 		height_rate_target = math::constrain(height_rate_target, -target_sinkrate_m_s, target_climbrate_m_s);
 
@@ -218,30 +213,26 @@ void TECSAltitudeReferenceModel::initialize(const AltitudeReferenceState &state)
 	_velocity_control_traj_generator.reset(0.f, init_state_alt_rate, init_state_alt);
 }
 
-void TECSControl::initialize(const Setpoint &setpoint, const Input &input, Param &param, const Flag &flag)
+void TECSControl::initialize(const Setpoint &setpoint, const Input &input, const Param &param, const Flag &flag)
 {
 	resetIntegrals();
 
-	AltitudePitchControl control_setpoint;
-
-	control_setpoint.tas_rate_setpoint = _calcAirspeedControlOutput(setpoint, input, param, flag);
-
-	control_setpoint.altitude_rate_setpoint = _calcAltitudeControlOutput(setpoint, input, param);
-
-	SpecificEnergyRates specific_energy_rate{_calcSpecificEnergyRates(control_setpoint, input)};
-
-	_detectUnderspeed(input, param, flag);
-
-	const SpecificEnergyWeighting weight{_updateSpeedAltitudeWeights(param, flag)};
-	ControlValues seb_rate{_calcPitchControlSebRate(weight, specific_energy_rate)};
-
-	_pitch_setpoint = _calcPitchControlOutput(input, seb_rate, param, flag);
+	// Initialization always goes through the altitude loop, even if a direct height rate setpoint is given
+	Setpoint altitude_loop_setpoint{setpoint};
+	altitude_loop_setpoint.altitude_rate_setpoint_direct = NAN;
 
 	const STERateLimit limit{_calculateTotalEnergyRateLimit(param)};
+	const SpecificEnergyRates specific_energy_rate{_updateOuterLoops(altitude_loop_setpoint, input, limit, param, flag)};
 
-	_ste_rate_estimate_filter.reset(specific_energy_rate.spe_rate.estimate + specific_energy_rate.ske_rate.estimate);
+	const SpecificEnergyWeighting weight{_updateSpeedAltitudeWeights(param, flag)};
+	const SpecificEnergyRates pitch_specific_energy_rate{_calcPitchControlEnergyRates(setpoint, input, limit,
+			specific_energy_rate, param, flag, weight)};
+	ControlValues seb_rate{_calcPitchControlSebRate(weight, pitch_specific_energy_rate)};
+
+	_pitch_setpoint = _calcPitchControlOutput(input, seb_rate, param);
 
 	ControlValues ste_rate{_calcThrottleControlSteRate(limit, specific_energy_rate, param)};
+	_ste_rate_error_filter.reset(_getControlError(ste_rate));
 
 	_throttle_setpoint = _calcThrottleControlOutput(limit, ste_rate, param, flag);
 
@@ -252,22 +243,31 @@ void TECSControl::initialize(const Setpoint &setpoint, const Input &input, Param
 	_debug_output.energy_balance_rate_estimate = seb_rate.estimate;
 	_debug_output.energy_balance_rate_sp = seb_rate.setpoint;
 	_debug_output.pitch_integrator = _pitch_integ_state;
-	_debug_output.altitude_rate_control = control_setpoint.altitude_rate_setpoint;
-	_debug_output.true_airspeed_derivative_control = control_setpoint.tas_rate_setpoint;
 }
 
-void TECSControl::update(const float dt, const Setpoint &setpoint, const Input &input, Param &param, const Flag &flag)
+void TECSControl::update(const float dt, const Setpoint &setpoint, const Input &input, const Param &param,
+			 const Flag &flag)
 {
 	// Input checking
-	if (!TIMESTAMP_VALID(dt)) {
+	if (!isValidTimeStep(dt)) {
 		// Do not update the states and output.
-		PX4_WARN("Time intervall is not valid.");
 		return;
 	}
 
-	AltitudePitchControl control_setpoint;
+	const STERateLimit limit{_calculateTotalEnergyRateLimit(param)};
+	const SpecificEnergyRates specific_energy_rate{_updateOuterLoops(setpoint, input, limit, param, flag)};
 
-	control_setpoint.tas_rate_setpoint = _calcAirspeedControlOutput(setpoint, input, param, flag);
+	_calcPitchControl(dt, setpoint, input, limit, specific_energy_rate, param, flag);
+
+	_calcThrottleControl(dt, limit, specific_energy_rate, param, flag);
+}
+
+TECSControl::SpecificEnergyRates TECSControl::_updateOuterLoops(const Setpoint &setpoint, const Input &input,
+		const STERateLimit &limit, const Param &param, const Flag &flag)
+{
+	OuterLoopSetpoints control_setpoint;
+
+	control_setpoint.tas_rate_setpoint = _calcAirspeedControlOutput(setpoint, input, limit, param, flag);
 
 	if (PX4_ISFINITE(setpoint.altitude_rate_setpoint_direct)) {
 		// direct height rate control
@@ -278,18 +278,14 @@ void TECSControl::update(const float dt, const Setpoint &setpoint, const Input &
 		control_setpoint.altitude_rate_setpoint = _calcAltitudeControlOutput(setpoint, input, param);
 	}
 
-	SpecificEnergyRates specific_energy_rate{_calcSpecificEnergyRates(control_setpoint, input)};
+	const SpecificEnergyRates specific_energy_rate{_calcSpecificEnergyRates(control_setpoint, input)};
 
 	_detectUnderspeed(input, param, flag);
 
-	_calcPitchControl(dt, input, specific_energy_rate, param, flag);
-
-	_calcThrottleControl(dt, specific_energy_rate, param, flag);
-
 	_debug_output.altitude_rate_control = control_setpoint.altitude_rate_setpoint;
 	_debug_output.true_airspeed_derivative_control = control_setpoint.tas_rate_setpoint;
-	_debug_output.pitch_integrator = _pitch_integ_state;
-	_debug_output.throttle_integrator = _throttle_integ_state;
+
+	return specific_energy_rate;
 }
 
 TECSControl::STERateLimit TECSControl::_calculateTotalEnergyRateLimit(const Param &param) const
@@ -302,20 +298,20 @@ TECSControl::STERateLimit TECSControl::_calculateTotalEnergyRateLimit(const Para
 	return limit;
 }
 
-float TECSControl::_calcAirspeedControlOutput(const Setpoint &setpoint, const Input &input, const Param &param,
-		const Flag &flag) const
+float TECSControl::_calcAirspeedControlOutput(const Setpoint &setpoint, const Input &input, const STERateLimit &limit,
+		const Param &param, const Flag &flag) const
 {
 	float airspeed_rate_output{0.0f};
-
-	const STERateLimit limit{_calculateTotalEnergyRateLimit(param)};
 
 	// calculate the demanded true airspeed rate of change based on first order response of true airspeed error
 	// if airspeed measurement is not enabled then always set the rate setpoint to zero in order to avoid constant rate setpoints
 	if (flag.airspeed_enabled) {
 		// Calculate limits for the demanded rate of change of speed based on physical performance limits
-		// with a 50% margin to allow the total energy controller to correct for errors.
-		const float max_tas_rate_sp = 0.5f * limit.STE_rate_max / math::max(input.tas, FLT_EPSILON);
-		const float min_tas_rate_sp = 0.5f * limit.STE_rate_min / math::max(input.tas, FLT_EPSILON);
+		// with a 50% margin to allow the total energy controller to correct for errors. Increase it in case of fast descend
+		const float max_tas_rate_sp = (param.fast_descend * 0.5f + 0.5f) * limit.STE_rate_max / math::max(input.tas,
+					      FLT_EPSILON);
+		const float min_tas_rate_sp = (param.fast_descend * 0.5f + 0.5f) * limit.STE_rate_min / math::max(input.tas,
+					      FLT_EPSILON);
 		airspeed_rate_output = constrain((setpoint.tas_setpoint - input.tas) * param.airspeed_error_gain, min_tas_rate_sp,
 						 max_tas_rate_sp);
 	}
@@ -334,13 +330,15 @@ float TECSControl::_calcAltitudeControlOutput(const Setpoint &setpoint, const In
 	return altitude_rate_output;
 }
 
-TECSControl::SpecificEnergyRates TECSControl::_calcSpecificEnergyRates(const AltitudePitchControl &control_setpoint,
+TECSControl::SpecificEnergyRates TECSControl::_calcSpecificEnergyRates(const OuterLoopSetpoints &control_setpoint,
 		const Input &input) const
 {
 	SpecificEnergyRates specific_energy_rates;
 	// Calculate specific energy rate demands in units of (m**2/sec**3)
 	specific_energy_rates.spe_rate.setpoint = control_setpoint.altitude_rate_setpoint *
 			CONSTANTS_ONE_G; // potential energy rate of change
+
+	// d/dt(0.5 V^2) = V * dV/dt: use measured TAS, not the TAS setpoint, to keep the airspeed loop linear
 	specific_energy_rates.ske_rate.setpoint = input.tas *
 			control_setpoint.tas_rate_setpoint; // kinetic energy rate of change
 
@@ -353,25 +351,19 @@ TECSControl::SpecificEnergyRates TECSControl::_calcSpecificEnergyRates(const Alt
 
 void TECSControl::_detectUnderspeed(const Input &input, const Param &param, const Flag &flag)
 {
-	if (!flag.detect_underspeed_enabled) {
+	if (!flag.detect_underspeed_enabled || !flag.airspeed_enabled) {
 		_ratio_undersped = 0.0f;
 		return;
 	}
 
-	// this is the expected (something like standard) deviation from the airspeed setpoint that we allow the airspeed
-	// to vary in before ramping in underspeed mitigation
-	const float tas_error_bound = param.tas_error_percentage * param.equivalent_airspeed_trim;
+	// Underspeed starts at 1/3 stall + 2/3 min
+	const float tas_underspeed_starting = (param.tas_stall + 2.f * param.tas_min) / 3.f;
 
-	// this is the soft boundary where underspeed mitigation is ramped in
-	// NOTE: it's currently the same as the error bound, but separated here to indicate these values do not in general
-	// need to be the same
-	const float tas_underspeed_soft_bound = param.tas_error_percentage * param.equivalent_airspeed_trim;
+	// Underspeed complete halfway between stall and start, but limit ramp width to 2 m/s
+	const float tas_underspeed_complete = fmaxf(0.5f * (param.tas_stall + tas_underspeed_starting),
+					      tas_underspeed_starting - 2.0f);
 
-	const float tas_fully_undersped = math::max(param.tas_min - tas_error_bound - tas_underspeed_soft_bound, 0.0f);
-	const float tas_starting_to_underspeed = math::max(param.tas_min - tas_error_bound, tas_fully_undersped);
-
-	_ratio_undersped = 1.0f - math::constrain((input.tas - tas_fully_undersped) /
-			   math::max(tas_starting_to_underspeed - tas_fully_undersped, FLT_EPSILON), 0.0f, 1.0f);
+	_ratio_undersped = math::interpolate(input.tas, tas_underspeed_complete, tas_underspeed_starting, 1.0f, 0.0f);
 }
 
 TECSControl::SpecificEnergyWeighting TECSControl::_updateSpeedAltitudeWeights(const Param &param, const Flag &flag)
@@ -381,37 +373,80 @@ TECSControl::SpecificEnergyWeighting TECSControl::_updateSpeedAltitudeWeights(co
 	// Calculate the weight applied to control of specific kinetic energy error
 	float pitch_speed_weight = constrain(param.pitch_speed_weight, 0.0f, 2.0f);
 
-	if (_ratio_undersped > FLT_EPSILON && flag.airspeed_enabled) {
-		pitch_speed_weight = 2.0f * _ratio_undersped + (1.0f - _ratio_undersped) * pitch_speed_weight;
+	// Underspeed or fast descend: interpolate speed weight from nominal
+	// towards max. We take the maximum of the two - this keeps the speed
+	// weight continuous, even when underspeed and fast descend are combined
+	const float max_ratio = fmaxf(_ratio_undersped, param.fast_descend);
+	pitch_speed_weight = max_ratio * 2.0f + (1.0f - max_ratio) * pitch_speed_weight;
 
-	} else if (!flag.airspeed_enabled) {
+	if (!flag.airspeed_enabled) {
 		pitch_speed_weight = 0.0f;
-
 	}
 
-	// don't allow any weight to be larger than one, as it has the same effect as reducing the control
-	// loop time constant and therefore can lead to a destabilization of that control loop
-	weight.spe_weighting = constrain(2.0f - pitch_speed_weight, 0.f, 1.f);
-	weight.ske_weighting = constrain(pitch_speed_weight, 0.f, 1.f);
+	weight.spe_weighting = constrain(2.0f - pitch_speed_weight, 0.f, 2.f);
+	weight.ske_weighting = constrain(pitch_speed_weight, 0.f, 2.f);
 
 	return weight;
 }
 
-void TECSControl::_calcPitchControl(float dt, const Input &input, const SpecificEnergyRates &specific_energy_rates,
-				    const Param &param,
-				    const Flag &flag)
+float TECSControl::_calcPitchControlSkeRateSetpoint(const Setpoint &setpoint, const Input &input,
+		const STERateLimit &limit, const Param &param, const Flag &flag, const SpecificEnergyWeighting &weight) const
+{
+	// Trading altitude for speed with pitch is only wanted up to trim airspeed. Above trim, accelerating is left to
+	// the throttle loop: if it saturates, the vehicle settles at a lower airspeed instead of below the altitude setpoint.
+	// The airspeed setpoint seen by the pitch loop is therefore capped at max(trim, current airspeed). Between trim
+	// and the setpoint the pitch loop holds altitude, while an overspeed above the setpoint is still corrected.
+	// With a speed weight of 2 (speed priority, e.g. gliders, fast descend or underspeed) pitch is the only way to
+	// track the setpoint, so the cap is faded out as the weight goes from 1 to 2.
+	const float tas_setpoint_capped = min(setpoint.tas_setpoint, max(param.tas_trim, input.tas));
+
+	Setpoint pitch_control_setpoint{setpoint};
+	pitch_control_setpoint.tas_setpoint = lerp(tas_setpoint_capped, setpoint.tas_setpoint,
+					      constrain(weight.ske_weighting - 1.f, 0.f, 1.f));
+
+	// d/dt(0.5 V^2) = V * dV/dt: the measured airspeed, not the setpoint, keeps the airspeed loop linear
+	return input.tas * _calcAirspeedControlOutput(pitch_control_setpoint, input, limit, param, flag);
+}
+
+TECSControl::SpecificEnergyRates TECSControl::_calcPitchControlEnergyRates(const Setpoint &setpoint,
+		const Input &input, const STERateLimit &limit, const SpecificEnergyRates &specific_energy_rates,
+		const Param &param, const Flag &flag, const SpecificEnergyWeighting &weight) const
+{
+	SpecificEnergyRates pitch_specific_energy_rates{specific_energy_rates};
+	pitch_specific_energy_rates.ske_rate.setpoint = _calcPitchControlSkeRateSetpoint(setpoint, input, limit, param, flag,
+			weight);
+
+	// Between trim airspeed and the airspeed setpoint the throttle alone accelerates the vehicle. The capped setpoint
+	// above already removes the kinetic setpoint of the pitch loop there, faded in with speed priority. But the
+	// throttle's acceleration would still show up in the kinetic energy rate estimate, and the pitch loop would pitch
+	// up to turn it into height. Remove the estimate from the pitch loop in this band as well, with the same fade, so
+	// that pitch controls height only. The setpoint must not be scaled again, or it would be faded twice.
+	const bool throttle_accelerates = input.tas > param.tas_trim && input.tas < setpoint.tas_setpoint;
+	const float kinetic_estimate_gain = throttle_accelerates ? constrain(weight.ske_weighting - 1.f, 0.f, 1.f) : 1.f;
+	pitch_specific_energy_rates.ske_rate.estimate *= kinetic_estimate_gain;
+
+	return pitch_specific_energy_rates;
+}
+
+void TECSControl::_calcPitchControl(float dt, const Setpoint &setpoint, const Input &input, const STERateLimit &limit,
+				    const SpecificEnergyRates &specific_energy_rates, const Param &param, const Flag &flag)
 {
 	const SpecificEnergyWeighting weight{_updateSpeedAltitudeWeights(param, flag)};
-	ControlValues seb_rate{_calcPitchControlSebRate(weight, specific_energy_rates)};
+
+	const SpecificEnergyRates pitch_specific_energy_rates{_calcPitchControlEnergyRates(setpoint, input, limit,
+			specific_energy_rates, param, flag, weight)};
+
+	ControlValues seb_rate{_calcPitchControlSebRate(weight, pitch_specific_energy_rates)};
 
 	_calcPitchControlUpdate(dt, input, seb_rate, param);
-	const float pitch_setpoint{_calcPitchControlOutput(input, seb_rate, param, flag)};
+	const float pitch_setpoint{_calcPitchControlOutput(input, seb_rate, param)};
 
 	// Comply with the specified vertical acceleration limit by applying a pitch rate limit
 	// NOTE: at zero airspeed, the pitch increment is unbounded
 	const float pitch_increment = dt * param.vert_accel_limit / math::max(input.tas, FLT_EPSILON);
 	_pitch_setpoint = constrain(pitch_setpoint, _pitch_setpoint - pitch_increment,
 				    _pitch_setpoint + pitch_increment);
+	_pitch_setpoint = constrain(_pitch_setpoint, param.pitch_min, param.pitch_max);
 
 	//Debug Output
 	_debug_output.energy_balance_rate_estimate = seb_rate.estimate;
@@ -446,13 +481,27 @@ TECSControl::ControlValues TECSControl::_calcPitchControlSebRate(const SpecificE
 void TECSControl::_calcPitchControlUpdate(float dt, const Input &input, const ControlValues &seb_rate,
 		const Param &param)
 {
+
+	// In fast descend, the pitch integrator converges to the (substantially
+	// negative) pitch. Ramp it down with decreasing fast descend ratio,
+	// such that it is zero when the ratio becomes 0 again.
+	if (param.fast_descend < _fast_descend_prev && _fast_descend_prev > FLT_EPSILON) {
+		_pitch_integ_state *= param.fast_descend / _fast_descend_prev;
+	}
+
+	_fast_descend_prev = param.fast_descend;
+
 	if (param.integrator_gain_pitch > FLT_EPSILON) {
 
-		// Calculate derivative from change in climb angle to rate of change of specific energy balance
-		const float climb_angle_to_SEB_rate = input.tas * CONSTANTS_ONE_G;
+		const float climb_angle_to_SEB_rate = _climbAngleToSebRate(input, param);
 
 		// Calculate pitch integrator input term
 		float pitch_integ_input = _getControlError(seb_rate) * param.integrator_gain_pitch / climb_angle_to_SEB_rate;
+
+		// Guard against NaN integrator input - discard bad input sample (e.g., exiting offboard velocity mode)
+		if (!PX4_ISFINITE(pitch_integ_input)) {
+			pitch_integ_input = 0.f;
+		}
 
 		// Prevent the integrator changing in a direction that will increase pitch demand saturation
 		if (_pitch_setpoint >= param.pitch_max) {
@@ -462,47 +511,66 @@ void TECSControl::_calcPitchControlUpdate(float dt, const Input &input, const Co
 			pitch_integ_input = max(pitch_integ_input, 0.f);
 		}
 
-		// Update the pitch integrator state.
+		// Update the pitch integrator state
 		_pitch_integ_state = _pitch_integ_state + pitch_integ_input * dt;
+
+		// Safety check: reset integrator if state became corrupted
+		if (!PX4_ISFINITE(_pitch_integ_state)) {
+			_pitch_integ_state = 0.f;
+		}
 
 	} else {
 		_pitch_integ_state = 0.0f;
 	}
 }
 
-float TECSControl::_calcPitchControlOutput(const Input &input, const ControlValues &seb_rate, const Param &param,
-		const Flag &flag) const
+float TECSControl::_climbAngleToSebRate(const Input &input, const Param &param)
 {
-	// Calculate derivative from change in climb angle to rate of change of specific energy balance
-	const float climb_angle_to_SEB_rate = input.tas * CONSTANTS_ONE_G;
+	// max() returns its second argument for a NaN first one, so a NaN airspeed falls back to the minimum airspeed
+	return max(input.tas, param.tas_min, FLT_EPSILON) * CONSTANTS_ONE_G;
+}
 
+float TECSControl::_calcPitchControlOutput(const Input &input, const ControlValues &seb_rate, const Param &param) const
+{
 	// Calculate a specific energy correction that doesn't include the integrator contribution
 	float SEB_rate_correction = _getControlError(seb_rate) * param.pitch_damping_gain +
 				    param.seb_rate_ff *
 				    seb_rate.setpoint;
 
-	// Convert the specific energy balance rate correction to a target pitch angle. This calculation assumes:
+	// Convert the specific energy balance rate correction to a climb angle and add the level-flight pitch, the angle
+	// of attack at zero climb angle, to get the absolute pitch setpoint. This calculation assumes:
 	// a) The climb angle follows pitch angle with a lag that is small enough not to destabilise the control loop.
-	// b) The offset between climb angle and pitch angle (angle of attack) is constant, excluding the effect of
-	// pitch transients due to control action or turbulence.
-	const float pitch_setpoint_unc = SEB_rate_correction / climb_angle_to_SEB_rate + _pitch_integ_state;
+	// b) The offset between climb angle and pitch angle (angle of attack) is constant and equal to the level-flight
+	// pitch, excluding the effect of pitch transients due to control action or turbulence.
+	float pitch_setpoint_unc = SEB_rate_correction / _climbAngleToSebRate(input, param) + _pitch_integ_state
+				   + param.level_flight_pitch;
+
+	// Guard against a non-finite feedforward/damping contribution (e.g. seb_rate going NaN on the energy/speed
+	// side when exiting offboard velocity mode). constrain() does not reject NaN, so fall back to the integrator
+	// state, which is kept finite by _calcPitchControlUpdate, to avoid latching a NaN pitch demand.
+	if (!PX4_ISFINITE(pitch_setpoint_unc)) {
+		pitch_setpoint_unc = _pitch_integ_state + param.level_flight_pitch;
+	}
 
 	return constrain(pitch_setpoint_unc, param.pitch_min, param.pitch_max);
 }
 
-void TECSControl::_calcThrottleControl(float dt, const SpecificEnergyRates &specific_energy_rates, const Param &param,
-				       const Flag &flag)
+void TECSControl::_calcThrottleControl(float dt, const STERateLimit &limit,
+				       const SpecificEnergyRates &specific_energy_rates, const Param &param, const Flag &flag)
 {
-	const STERateLimit limit{_calculateTotalEnergyRateLimit(param)};
-
-	// Update STE rate estimate LP filter
-	const float STE_rate_estimate_raw = specific_energy_rates.spe_rate.estimate + specific_energy_rates.ske_rate.estimate;
-	_ste_rate_estimate_filter.setParameters(dt, param.ste_rate_time_const);
-	_ste_rate_estimate_filter.update(STE_rate_estimate_raw);
-
 	ControlValues ste_rate{_calcThrottleControlSteRate(limit, specific_energy_rates, param)};
-	_calcThrottleControlUpdate(dt, limit, ste_rate, param, flag);
-	float throttle_setpoint{_calcThrottleControlOutput(limit, ste_rate, param, flag)};
+
+	_ste_rate_error_filter.setParameters(dt, param.ste_rate_time_const);
+	_ste_rate_error_filter.update(_getControlError(ste_rate));
+
+	// During fast descend, we control airspeed over the pitch control loop. Give minimal thrust as soon as we are descending
+	float throttle_setpoint{param.throttle_min};
+
+	if (!fastDescendFullyEngaged(param.fast_descend)) {
+		_calcThrottleControlUpdate(dt, limit, ste_rate, param, flag);
+		throttle_setpoint = (1.f - param.fast_descend) * _calcThrottleControlOutput(limit, ste_rate, param,
+				    flag) + param.fast_descend * param.throttle_min;
+	}
 
 	// Rate limit the throttle demand
 	if (fabsf(param.throttle_slewrate) > FLT_EPSILON) {
@@ -533,7 +601,7 @@ TECSControl::ControlValues TECSControl::_calcThrottleControlSteRate(const STERat
 	ste_rate.setpoint += param.load_factor_correction * (param.load_factor - 1.f);
 
 	ste_rate.setpoint = constrain(ste_rate.setpoint, limit.STE_rate_min, limit.STE_rate_max);
-	ste_rate.estimate = _ste_rate_estimate_filter.getState();
+	ste_rate.estimate = specific_energy_rates.spe_rate.estimate + specific_energy_rates.ske_rate.estimate;
 
 	return ste_rate;
 }
@@ -541,27 +609,28 @@ TECSControl::ControlValues TECSControl::_calcThrottleControlSteRate(const STERat
 void TECSControl::_calcThrottleControlUpdate(float dt, const STERateLimit &limit, const ControlValues &ste_rate,
 		const Param &param, const Flag &flag)
 {
-	// Calculate gain scaler from specific energy rate error to throttle
-	const float STE_rate_to_throttle = 1.0f / (limit.STE_rate_max - limit.STE_rate_min);
+	const float STE_rate_to_throttle = _steRateToThrottle(limit);
 
 	// Integral handling
 	if (flag.airspeed_enabled) {
 		if (param.integrator_gain_throttle > FLT_EPSILON) {
 			// underspeed conditions zero out integration
-			float throttle_integ_input = (_getControlError(ste_rate) * param.integrator_gain_throttle) * dt *
+			float throttle_integ_input = (_ste_rate_error_filter.getState() * param.integrator_gain_throttle) * dt *
 						     STE_rate_to_throttle * (1.0f - _ratio_undersped);
 
 			// only allow integrator propagation into direction which unsaturates throttle
 			if (_throttle_setpoint >= param.throttle_max) {
 				throttle_integ_input = math::min(0.f, throttle_integ_input);
 
-			} else if (_throttle_setpoint <= param.throttle_min) {
+			}
+
+			if (_throttle_setpoint <= param.throttle_min) {
 				throttle_integ_input = math::max(0.f, throttle_integ_input);
 			}
 
 			// Calculate a throttle demand from the integrated total energy rate error
 			// This will be added to the total throttle demand to compensate for steady state errors
-			_throttle_integ_state = _throttle_integ_state + throttle_integ_input;
+			_throttle_integ_state = PX4_ISFINITE(throttle_integ_input) ? _throttle_integ_state + throttle_integ_input : 0.f;
 
 		} else {
 			_throttle_integ_state = 0.0f;
@@ -574,8 +643,7 @@ float TECSControl::_calcThrottleControlOutput(const STERateLimit &limit, const C
 		const Param &param,
 		const Flag &flag) const
 {
-	// Calculate gain scaler from specific energy rate error to throttle
-	const float STE_rate_to_throttle = 1.0f / (limit.STE_rate_max - limit.STE_rate_min);
+	const float STE_rate_to_throttle = _steRateToThrottle(limit);
 
 	// Calculate a predicted throttle from the demanded rate of change of energy, using the cruise throttle
 	// as the starting point. Assume:
@@ -600,8 +668,8 @@ float TECSControl::_calcThrottleControlOutput(const STERateLimit &limit, const C
 
 	}
 
-	// Add proportional and derivative control feedback to the predicted throttle and constrain to throttle limits
-	float throttle_setpoint = (_getControlError(ste_rate) * param.throttle_damping_gain) * STE_rate_to_throttle +
+	// Add proportional control feedback to the predicted throttle and constrain to throttle limits
+	float throttle_setpoint = (_ste_rate_error_filter.getState() * param.throttle_damping_gain) * STE_rate_to_throttle +
 				  throttle_predicted;
 
 	if (flag.airspeed_enabled) {
@@ -627,104 +695,164 @@ void TECSControl::resetIntegrals()
 	_throttle_integ_state = 0.0f;
 }
 
-void TECS::initialize(const float altitude, const float altitude_rate, const float equivalent_airspeed,
-		      const float eas_to_tas)
+void TECS::initControlParams(const Input &input)
+{
+	// Update parameters from input
+	// Reference model
+	_reference_param.target_climbrate = input.target_climbrate;
+	_reference_param.target_sinkrate = input.target_sinkrate;
+	// Control
+	_control_param.tas_min = input.eas_to_tas * _equivalent_airspeed_min;
+	_control_param.tas_stall = input.eas_to_tas * _equivalent_airspeed_stall;
+	_control_param.tas_max = input.eas_to_tas * _equivalent_airspeed_max;
+	_control_param.tas_trim = input.eas_to_tas * _control_param.equivalent_airspeed_trim;
+	_control_param.pitch_max = input.pitch_max;
+	_control_param.pitch_min = input.pitch_min;
+	_control_param.throttle_trim = input.throttle_trim;
+	_control_param.throttle_max = input.throttle_max;
+	_control_param.throttle_min = input.throttle_min;
+}
+
+float TECS::calcTrueAirspeedSetpoint(float eas_to_tas, float eas_setpoint)
+{
+	return lerp(eas_to_tas * eas_setpoint, _control_param.tas_max, _fast_descend);
+}
+
+void TECS::initialize(const Input &input)
 {
 	// Init subclasses
-	TECSAltitudeReferenceModel::AltitudeReferenceState current_state{.alt = altitude,
-			.alt_rate = altitude_rate};
+	TECSAltitudeReferenceModel::AltitudeReferenceState current_state{.alt = input.altitude,
+			.alt_rate = input.altitude_rate};
 	_altitude_reference_model.initialize(current_state);
-	_airspeed_filter.initialize(equivalent_airspeed);
+	_airspeed_filter.initialize(input.equivalent_airspeed, _airspeed_filter_param.equivalent_airspeed_trim,
+				    _control_flag.airspeed_enabled);
+
+	// Seed the controller from the filter, which falls back to trim airspeed without a valid measurement,
+	// so the controller sees the same airspeed on reset as on every following update
+	const float true_airspeed = input.eas_to_tas * _airspeed_filter.getState().speed;
 
 	TECSControl::Setpoint control_setpoint;
 	control_setpoint.altitude_reference = _altitude_reference_model.getAltitudeReference();
-	control_setpoint.altitude_rate_setpoint_direct =
-		_altitude_reference_model.getAltitudeReference().alt_rate; // init to reference altitude rate
-	control_setpoint.tas_setpoint = equivalent_airspeed * eas_to_tas;
+	control_setpoint.altitude_rate_setpoint_direct = NAN; // initialization always goes through the altitude loop
+	control_setpoint.tas_setpoint = true_airspeed;
 
-	const TECSControl::Input control_input{ .altitude = altitude,
-						.altitude_rate = altitude_rate,
-						.tas = eas_to_tas * equivalent_airspeed,
+	const TECSControl::Input control_input{ .altitude = input.altitude,
+						.altitude_rate = input.altitude_rate,
+						.tas = true_airspeed,
 						.tas_rate = 0.0f};
 
 	_control.initialize(control_setpoint, control_input, _control_param, _control_flag);
 
-	_debug_status.control = _control.getDebugOutput();
-	_debug_status.true_airspeed_filtered = eas_to_tas * _airspeed_filter.getState().speed;
-	_debug_status.true_airspeed_derivative = eas_to_tas * _airspeed_filter.getState().speed_rate;
-	_debug_status.altitude_reference = _altitude_reference_model.getAltitudeReference().alt;
-	_debug_status.height_rate_reference = _altitude_reference_model.getAltitudeReference().alt_rate;
-	_debug_status.height_rate_direct = _altitude_reference_model.getHeightRateSetpointDirect();
-
-	_update_timestamp = hrt_absolute_time();
+	_fast_descend = 0.f;
+	_enabled_fast_descend_timestamp = 0U;
 }
 
-void TECS::update(float pitch, float altitude, float hgt_setpoint, float EAS_setpoint, float equivalent_airspeed,
-		  float eas_to_tas, float throttle_min, float throttle_setpoint_max,
-		  float throttle_trim, float pitch_limit_min, float pitch_limit_max, float target_climbrate,
-		  float target_sinkrate, const float speed_deriv_forward, float hgt_rate, float hgt_rate_sp)
+void TECS::update(const Input &input)
 {
-
 	// Calculate the time since last update (seconds)
-	const hrt_abstime now(hrt_absolute_time());
-	const float dt = static_cast<float>((now - _update_timestamp)) / 1_s;
+	const hrt_abstime now = hrt_absolute_time();
+	const float dt = static_cast<float>(now - _update_timestamp) * 1e-6f;
 
-	// Update parameters from input
-	// Reference model
-	_reference_param.target_climbrate = target_climbrate;
-	_reference_param.target_sinkrate = target_sinkrate;
-	// Control
-	_control_param.tas_min = eas_to_tas * _equivalent_airspeed_min;
-	_control_param.pitch_max = pitch_limit_max;
-	_control_param.pitch_min = pitch_limit_min;
-	_control_param.throttle_trim = throttle_trim;
-	_control_param.throttle_max = throttle_setpoint_max;
-	_control_param.throttle_min = throttle_min;
+	initControlParams(input);
 
 	if (dt < DT_MIN) {
-		// Update intervall too small, do not update. Assume constant states/output in this case.
+		// Update interval too small, do not update. Assume constant states/output in this case.
 		return;
 	}
 
+	float true_airspeed_setpoint;
+
 	if (dt > DT_MAX || _update_timestamp == 0UL) {
-		// Update time intervall too large, can't guarantee sanity of state updates anymore. reset the control loop.
-		initialize(altitude, hgt_rate, equivalent_airspeed, eas_to_tas);
+		// Update time interval too large, can't guarantee sanity of state updates anymore. reset the control loop.
+		initialize(input);
+		true_airspeed_setpoint = calcTrueAirspeedSetpoint(input.eas_to_tas, input.equivalent_airspeed_setpoint);
 
 	} else {
+		/* Check if we want to fast descend. On fast descend, we set the throttle to min, and use the altitude control
+		loop to control the speed to the maximum airspeed. */
+		_setFastDescend(input.altitude_setpoint, input.altitude);
+		_control_param.fast_descend = _fast_descend;
+
 		// Update airspeedfilter submodule
-		const TECSAirspeedFilter::Input airspeed_input{ .equivalent_airspeed = equivalent_airspeed,
-				.equivalent_airspeed_rate = speed_deriv_forward / eas_to_tas};
+		const TECSAirspeedFilter::Input airspeed_input{ .equivalent_airspeed = input.equivalent_airspeed,
+				.equivalent_airspeed_rate = input.speed_deriv_forward / input.eas_to_tas};
 
 		_airspeed_filter.update(dt, airspeed_input, _airspeed_filter_param, _control_flag.airspeed_enabled);
-		const TECSAirspeedFilter::AirspeedFilterState eas = _airspeed_filter.getState();
 
 		// Update Reference model submodule
-		const TECSAltitudeReferenceModel::AltitudeReferenceState setpoint{ .alt = hgt_setpoint,
-				.alt_rate = hgt_rate_sp};
+		if (fastDescendFullyEngaged(_fast_descend)) {
+			// Reset the altitude reference model, while we are in fast descend.
+			const TECSAltitudeReferenceModel::AltitudeReferenceState init_state{
+				.alt = input.altitude,
+				.alt_rate = input.altitude_rate};
+			_altitude_reference_model.initialize(init_state);
 
-		_altitude_reference_model.update(dt, setpoint, altitude, hgt_rate, _reference_param);
+		} else if (_control.getUnderspeedRatio() > 0.5f) {
+			// Reset altitude reference during underspeed to prevent altitude error accumulation
+			// that would cause aggressive pitch-up (and potential secondary stall) on recovery.
+			const TECSAltitudeReferenceModel::AltitudeReferenceState init_state{
+				.alt = input.altitude,
+				.alt_rate = input.altitude_rate};
+			_altitude_reference_model.initialize(init_state);
+
+		} else {
+			const TECSAltitudeReferenceModel::AltitudeReferenceState setpoint{ .alt = input.altitude_setpoint,
+					.alt_rate = input.altitude_rate_setpoint};
+
+			_altitude_reference_model.update(dt, setpoint, input.altitude, input.altitude_rate, _reference_param);
+		}
 
 		TECSControl::Setpoint control_setpoint;
 		control_setpoint.altitude_reference = _altitude_reference_model.getAltitudeReference();
 		control_setpoint.altitude_rate_setpoint_direct = _altitude_reference_model.getHeightRateSetpointDirect();
-		control_setpoint.tas_setpoint = eas_to_tas * EAS_setpoint;
+		true_airspeed_setpoint = calcTrueAirspeedSetpoint(input.eas_to_tas, input.equivalent_airspeed_setpoint);
+		control_setpoint.tas_setpoint = true_airspeed_setpoint;
 
-		const TECSControl::Input control_input{ .altitude = altitude,
-							.altitude_rate = hgt_rate,
-							.tas = eas_to_tas * eas.speed,
-							.tas_rate = eas_to_tas * eas.speed_rate};
+		const TECSAirspeedFilter::AirspeedFilterState airspeed_state{_airspeed_filter.getState()};
+		const TECSControl::Input control_input{ .altitude = input.altitude,
+							.altitude_rate = input.altitude_rate,
+							.tas = input.eas_to_tas * airspeed_state.speed,
+							.tas_rate = input.eas_to_tas * airspeed_state.speed_rate};
 
 		_control.update(dt, control_setpoint, control_input, _control_param, _control_flag);
-
-		// Update time stamps
-		_update_timestamp = now;
-
-		_debug_status.control = _control.getDebugOutput();
-		_debug_status.true_airspeed_filtered = eas_to_tas * eas.speed;
-		_debug_status.true_airspeed_derivative = eas_to_tas * eas.speed_rate;
-		_debug_status.altitude_reference = control_setpoint.altitude_reference.alt;
-		_debug_status.height_rate_reference = control_setpoint.altitude_reference.alt_rate;
-		_debug_status.height_rate_direct = _altitude_reference_model.getHeightRateSetpointDirect();
 	}
+
+	_debug_status.control = _control.getDebugOutput();
+	_debug_status.true_airspeed_sp = true_airspeed_setpoint;
+	const TECSAirspeedFilter::AirspeedFilterState airspeed_state{_airspeed_filter.getState()};
+	const TECSAltitudeReferenceModel::AltitudeReferenceState altitude_reference{_altitude_reference_model.getAltitudeReference()};
+	_debug_status.true_airspeed_filtered = input.eas_to_tas * airspeed_state.speed;
+	_debug_status.true_airspeed_derivative = input.eas_to_tas * airspeed_state.speed_rate;
+	_debug_status.altitude_reference = altitude_reference.alt;
+	_debug_status.height_rate_reference = altitude_reference.alt_rate;
+	_debug_status.height_rate_direct = _altitude_reference_model.getHeightRateSetpointDirect();
+	_debug_status.fast_descend = _fast_descend;
+
+	_update_timestamp = now;
 }
 
+void TECS::_setFastDescend(const float alt_setpoint, const float alt)
+{
+	// disable fast descend if we are close to the target altitude or the altitude setpoint is not finite
+
+	if (PX4_ISFINITE(alt_setpoint) && _control_flag.airspeed_enabled && (_fast_descend_alt_err > FLT_EPSILON)
+	    && ((alt_setpoint + _fast_descend_alt_err) < alt)) {
+		auto now = hrt_absolute_time();
+
+		if (_enabled_fast_descend_timestamp == 0U) {
+			_enabled_fast_descend_timestamp = now;
+		}
+
+		_fast_descend = constrain(max(_fast_descend, static_cast<float>(now - _enabled_fast_descend_timestamp) /
+					      static_cast<float>(FAST_DESCEND_RAMP_UP_TIME)), 0.f, 1.f);
+
+	} else if (PX4_ISFINITE(alt_setpoint) && (_fast_descend > FLT_EPSILON) && (_fast_descend_alt_err > FLT_EPSILON)) {
+		// We're in fast descend, scale it down until FAST_DESCEND_HEIGHT_MARGIN above target altitude
+		_fast_descend = constrain((alt - alt_setpoint - FAST_DESCEND_HEIGHT_MARGIN) / _fast_descend_alt_err, 0.f, 1.f);
+		_enabled_fast_descend_timestamp = 0U;
+
+	} else {
+		_fast_descend = 0.f;
+		_enabled_fast_descend_timestamp = 0U;
+	}
+}

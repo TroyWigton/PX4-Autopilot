@@ -52,17 +52,8 @@
 #include <uORB/topics/vehicle_command.h>
 #include <uORB/topics/vehicle_constraints.h>
 #include <uORB/topics/vehicle_attitude.h>
-#include <uORB/topics/vehicle_trajectory_waypoint.h>
 #include <uORB/topics/home_position.h>
 #include <lib/geo/geo.h>
-
-struct ekf_reset_counters_s {
-	uint8_t xy;
-	uint8_t vxy;
-	uint8_t z;
-	uint8_t vz;
-	uint8_t heading;
-};
 
 class FlightTask : public ModuleParams
 {
@@ -87,6 +78,8 @@ public:
 	 * Call this to reset an active Flight Task
 	 */
 	virtual void reActivate();
+
+	virtual void initEkfResetCounters();
 
 	/**
 	 * To be called to adopt parameters from an arrived vehicle command
@@ -115,9 +108,6 @@ public:
 	 */
 	const trajectory_setpoint_s getTrajectorySetpoint();
 
-	const ekf_reset_counters_s getResetCounters() const { return _reset_counters; }
-	void setResetCounters(const ekf_reset_counters_s &counters) { _reset_counters = counters; }
-
 	/**
 	 * Get vehicle constraints.
 	 * The constraints can vary with task.
@@ -131,12 +121,6 @@ public:
 	 * @return landing gear
 	 */
 	const landing_gear_s &getGear() { return _gear; }
-
-	/**
-	 * Get avoidance desired waypoint
-	 * @return desired waypoints
-	 */
-	const vehicle_trajectory_waypoint_s &getAvoidanceWaypoint() { return _desired_waypoint; }
 
 	/**
 	 * All setpoints are set to NAN (uncontrolled), timestamp to zero
@@ -162,13 +146,6 @@ public:
 	}
 
 	virtual void overrideCruiseSpeed(const float cruise_speed_m_s) {}
-
-	void updateVelocityControllerFeedback(const matrix::Vector3f &vel_sp,
-					      const matrix::Vector3f &acc_sp)
-	{
-		_velocity_setpoint_feedback = vel_sp;
-		_acceleration_setpoint_feedback = acc_sp;
-	}
 
 protected:
 	uORB::SubscriptionData<vehicle_local_position_s> _sub_vehicle_local_position{ORB_ID(vehicle_local_position)};
@@ -198,6 +175,7 @@ protected:
 	virtual void _ekfResetHandlerPositionXY(const matrix::Vector2f &delta_xy) {};
 	virtual void _ekfResetHandlerVelocityXY(const matrix::Vector2f &delta_vxy) {};
 	virtual void _ekfResetHandlerPositionZ(float delta_z) {};
+	virtual void _ekfResetHandlerHagl(float delta_hagl) {};
 	virtual void _ekfResetHandlerVelocityZ(float delta_vz) {};
 	virtual void _ekfResetHandlerHeading(float delta_psi) {};
 
@@ -209,13 +187,13 @@ protected:
 
 	float _deltatime{}; /**< passed time in seconds since the task was last updated */
 
-	hrt_abstime _time_stamp_activate{}; /**< time stamp when task was activated */
 	hrt_abstime _time_stamp_current{}; /**< time stamp at the beginning of the current task update */
 	hrt_abstime _time_stamp_last{}; /**< time stamp when task was last updated */
 
 	/* Current vehicle state */
 	matrix::Vector3f _position; /**< current vehicle position */
 	matrix::Vector3f _velocity; /**< current vehicle velocity */
+	matrix::Vector3f _acceleration; /**< current vehicle acceleration (derivative of velocity) */
 
 	float _yaw{}; /**< current vehicle yaw heading */
 	float _unaided_yaw{};
@@ -235,13 +213,19 @@ protected:
 	matrix::Vector3f _velocity_setpoint;
 	matrix::Vector3f _velocity_setpoint_feedback;
 	matrix::Vector3f _acceleration_setpoint;
-	matrix::Vector3f _acceleration_setpoint_feedback;
 	matrix::Vector3f _jerk_setpoint;
 
 	float _yaw_setpoint{};
 	float _yawspeed_setpoint{};
 
-	ekf_reset_counters_s _reset_counters{}; ///< Counters for estimator local position resets
+	struct ekf_reset_counters_s {
+		uint8_t xy;
+		uint8_t vxy;
+		uint8_t z;
+		uint8_t vz;
+		uint8_t heading;
+		uint8_t hagl;
+	} _reset_counters{}; ///< Counters for estimator local position resets
 
 	/**
 	 * Vehicle constraints.
@@ -250,12 +234,6 @@ protected:
 	vehicle_constraints_s _constraints{};
 
 	landing_gear_s _gear{};
-
-	/**
-	 * Desired waypoints.
-	 * Goals set by the FCU to be sent to the obstacle avoidance system.
-	 */
-	vehicle_trajectory_waypoint_s _desired_waypoint{};
 
 	DEFINE_PARAMETERS_CUSTOM_PARENT(ModuleParams,
 					(ParamFloat<px4::params::MPC_XY_VEL_MAX>) _param_mpc_xy_vel_max,

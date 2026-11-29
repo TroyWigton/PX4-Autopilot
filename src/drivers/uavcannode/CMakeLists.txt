@@ -31,10 +31,13 @@
 #
 ############################################################################
 
-set(LIBUAVCAN_DIR ${PX4_SOURCE_DIR}/src/drivers/uavcan/libuavcan)
-set(LIBUAVCAN_DIR_DRIVERS ${PX4_SOURCE_DIR}/src/drivers/uavcan/uavcan_drivers)
+set(LIBDRONECAN_DIR ${PX4_SOURCE_DIR}/src/drivers/uavcan/libdronecan)
+set(LIBDRONECAN_DIR_DRIVERS ${PX4_SOURCE_DIR}/src/drivers/uavcan/uavcan_drivers)
 
-px4_add_git_submodule(TARGET git_uavcan PATH ${LIBUAVCAN_DIR})
+set(DSDLC_DIR "${PX4_SOURCE_DIR}/src/drivers/uavcan/libdronecan/dsdl")
+
+px4_add_git_submodule(TARGET git_uavcan_dsdl PATH ${DSDLC_DIR})
+px4_add_git_submodule(TARGET git_uavcan_pydronecan PATH ${LIBDRONECAN_DIR}/libuavcan/dsdl_compiler/pydronecan)
 
 set(UAVCAN_USE_CPP03 ON CACHE BOOL "uavcan cpp03")
 set(UAVCAN_PLATFORM "generic")
@@ -42,22 +45,12 @@ set(UAVCAN_PLATFORM "generic")
 if(CONFIG_ARCH_CHIP)
 	if(${CONFIG_NET_CAN} MATCHES "y")
 		set(UAVCAN_DRIVER "socketcan")
-		set(UAVCAN_TIMER 1)
 	elseif(${CONFIG_ARCH_CHIP} MATCHES "kinetis")
 		set(UAVCAN_DRIVER "kinetis")
-		set(UAVCAN_TIMER 1)
 	elseif(${CONFIG_ARCH_CHIP} MATCHES "stm32h7")
 		set(UAVCAN_DRIVER "stm32h7")
-		set(UAVCAN_TIMER 5) # The default timer is TIM5
-		if (DEFINED config_uavcan_timer_override)
-			set (UAVCAN_TIMER  ${config_uavcan_timer_override})
-		endif()
 	elseif(${CONFIG_ARCH_CHIP} MATCHES "stm32")
 		set(UAVCAN_DRIVER "stm32")
-		set(UAVCAN_TIMER 5) # The default timer is TIM5
-		if (DEFINED config_uavcan_timer_override)
-			set (UAVCAN_TIMER  ${config_uavcan_timer_override})
-		endif()
 	endif()
 endif()
 
@@ -74,7 +67,6 @@ string(TOUPPER "${UAVCAN_DRIVER}" UAVCAN_DRIVER_UPPER)
 add_definitions(
 	-DUAVCAN_${UAVCAN_DRIVER_UPPER}_${OS_UPPER}=1
 	-DUAVCAN_${UAVCAN_DRIVER_UPPER}_NUM_IFACES=${config_uavcan_num_ifaces}
-	-DUAVCAN_${UAVCAN_DRIVER_UPPER}_TIMER_NUMBER=${UAVCAN_TIMER}
 	-DUAVCAN_CPP_VERSION=UAVCAN_CPP03
 	-DUAVCAN_DRIVER=uavcan_${UAVCAN_DRIVER}
 	-DUAVCAN_IMPLEMENT_PLACEMENT_NEW=1
@@ -89,25 +81,24 @@ add_compile_options(
 	-Wno-address-of-packed-member
 )
 set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL "" FORCE) # silence libuavcan deprecation warning for now (TODO: fix and remove)
-add_subdirectory(${LIBUAVCAN_DIR} libuavcan EXCLUDE_FROM_ALL)
+add_subdirectory(${LIBDRONECAN_DIR} libdronecan EXCLUDE_FROM_ALL)
 add_dependencies(uavcan prebuild_targets)
 
 # driver
-add_subdirectory(${LIBUAVCAN_DIR_DRIVERS}/${UAVCAN_DRIVER}/driver libuavcan_drivers EXCLUDE_FROM_ALL)
+add_subdirectory(${LIBDRONECAN_DIR_DRIVERS}/${UAVCAN_DRIVER}/driver libuavcan_drivers EXCLUDE_FROM_ALL)
 target_include_directories(uavcan_${UAVCAN_DRIVER}_driver PUBLIC
-	${LIBUAVCAN_DIR}/libuavcan/include
-	${LIBUAVCAN_DIR}/libuavcan/include/dsdlc_generated
+	${LIBDRONECAN_DIR}/libuavcan/include
+	${LIBDRONECAN_DIR}/libuavcan/include/dsdlc_generated
 )
 
 
 # generated DSDL
-set(DSDLC_DIR "${PX4_SOURCE_DIR}/src/drivers/uavcan/dsdl")
 set(DSDLC_INPUTS
-	"${LIBUAVCAN_DIR}/dsdl/ardupilot"
-	"${LIBUAVCAN_DIR}/dsdl/com"
-	"${LIBUAVCAN_DIR}/dsdl/cuav"
-	"${LIBUAVCAN_DIR}/dsdl/dronecan"
-	"${LIBUAVCAN_DIR}/dsdl/uavcan"
+	"${DSDLC_DIR}/ardupilot"
+	"${DSDLC_DIR}/com"
+	"${DSDLC_DIR}/cuav"
+	"${DSDLC_DIR}/dronecan"
+	"${DSDLC_DIR}/uavcan"
 )
 set(DSDLC_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/include/dsdlc_generated")
 
@@ -118,7 +109,7 @@ foreach(DSDLC_INPUT ${DSDLC_INPUTS})
 endforeach(DSDLC_INPUT)
 add_custom_command(OUTPUT px4_uavcan_dsdlc_run.stamp
 	COMMAND
-		${PYTHON_EXECUTABLE} ${LIBUAVCAN_DIR}/libuavcan/dsdl_compiler/libuavcan_dsdlc
+		${PYTHON_EXECUTABLE} ${LIBDRONECAN_DIR}/libuavcan/dsdl_compiler/libuavcan_dsdlc
 			--outdir ${DSDLC_OUTPUT} ${DSDLC_INPUTS}
 			#--verbose
 	COMMAND ${CMAKE_COMMAND} -E touch px4_uavcan_dsdlc_run.stamp
@@ -126,6 +117,19 @@ add_custom_command(OUTPUT px4_uavcan_dsdlc_run.stamp
 	COMMENT "PX4 UAVCAN dsdl compiler"
 )
 add_custom_target(px4_uavcan_dsdlc DEPENDS px4_uavcan_dsdlc_run.stamp)
+
+set(UAVCANNODE_SHELL_SRCS)
+if(CONFIG_UAVCANNODE_COMMAND_SHELL)
+	list(APPEND UAVCANNODE_SHELL_SRCS
+		UavcanNodeShell.hpp
+		UavcanNodeShell.cpp
+	)
+endif()
+
+set(UAVCANNODE_BL_UPDATE_LIBS)
+if(CONFIG_SYSTEMCMDS_BL_UPDATE)
+	list(APPEND UAVCANNODE_BL_UPDATE_LIBS bl_update_flash)
+endif()
 
 px4_add_module(
 	MODULE drivers__uavcannode
@@ -135,10 +139,10 @@ px4_add_module(
 		#-DDEBUG_BUILD
 	INCLUDES
 		${DSDLC_OUTPUT}
-		${LIBUAVCAN_DIR}/libuavcan/include
-		${LIBUAVCAN_DIR}/libuavcan/include/dsdlc_generated
-		${LIBUAVCAN_DIR}/libuavcan_drivers/posix/include
-		${LIBUAVCAN_DIR_DRIVERS}/${UAVCAN_DRIVER}/driver/include
+		${LIBDRONECAN_DIR}/libuavcan/include
+		${LIBDRONECAN_DIR}/libuavcan/include/dsdlc_generated
+		${LIBDRONECAN_DIR}/libuavcan/posix/include
+		${LIBDRONECAN_DIR_DRIVERS}/${UAVCAN_DRIVER}/driver/include
 	SRCS
 		allocator.hpp
 		uavcan_driver.hpp
@@ -146,6 +150,9 @@ px4_add_module(
 		UavcanNode.hpp
 		UavcanNodeParamManager.hpp
 		UavcanNodeParamManager.cpp
+		${UAVCANNODE_SHELL_SRCS}
+	MODULE_CONFIG
+		uavcannode_params.yaml
 	DEPENDS
 		arch_watchdog_iwdg
 		px4_uavcan_dsdlc
@@ -153,9 +160,18 @@ px4_add_module(
 		drivers_bootloaders
 		version
 		conversion
-		git_uavcan
+
+		git_uavcan_dsdl
+		git_uavcan_pydronecan
 		uavcan_${UAVCAN_DRIVER}_driver
 
 		# within libuavcan
 		uavcan
+
+		${UAVCANNODE_BL_UPDATE_LIBS}
 	)
+
+if(CONFIG_SYSTEMCMDS_BL_UPDATE)
+	target_compile_definitions(drivers__uavcannode PRIVATE
+		UAVCANNODE_BOOTLOADER_FILE="/etc/extras/${PX4_BOARD_VENDOR}_${PX4_BOARD_MODEL}_bootloader.bin")
+endif()

@@ -33,24 +33,28 @@
 
 #pragma once
 
+#include <mathlib/math/WhiteGaussianNoise.hpp>
+#include <lib/failure_injection/FailureInjection.hpp>
 #include <lib/perf/perf_counter.h>
 #include <px4_platform_common/defines.h>
 #include <px4_platform_common/module.h>
 #include <px4_platform_common/module_params.h>
 #include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
+#include <lib/drivers/barometer/PX4Barometer.hpp>
 #include <uORB/Publication.hpp>
-#include <uORB/PublicationMulti.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
+#include <uORB/topics/failure_injection.h>
 #include <uORB/topics/parameter_update.h>
-#include <uORB/topics/sensor_baro.h>
 #include <uORB/topics/vehicle_global_position.h>
 
 using namespace time_literals;
 
-class SensorBaroSim : public ModuleBase<SensorBaroSim>, public ModuleParams, public px4::ScheduledWorkItem
+class SensorBaroSim : public ModuleBase, public ModuleParams, public px4::ScheduledWorkItem
 {
 public:
+	static Descriptor desc;
+
 	SensorBaroSim();
 	~SensorBaroSim() override;
 
@@ -67,26 +71,28 @@ public:
 
 private:
 	void Run() override;
-
-	// generate white Gaussian noise sample with std=1
-	static float generate_wgn();
+	void updateFailureConfig();
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 	uORB::Subscription _vehicle_global_position_sub{ORB_ID(vehicle_global_position_groundtruth)};
 
-	bool _baro_rnd_use_last{false};
-	double _baro_rnd_y2{0.0};
+	failure_injection::Config _failure_config;
+
+	bool _baro_blocked{false};
+	bool _baro_stuck{false};
 	float _baro_drift_pa_per_sec{0.0};
 	float _baro_drift_pa{0.0};
+	float _last_pressure{0.0f};
+	float _last_temperature{0.0f};
 
 	hrt_abstime _last_update_time{0};
 
-	uORB::PublicationMulti<sensor_baro_s> _sensor_baro_pub{ORB_ID(sensor_baro)};
+	PX4Barometer _px4_baro{6620172}; // 6620172: DRV_BARO_DEVTYPE_BAROSIM, BUS: 1, ADDR: 4, TYPE: SIMULATION
 
 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
 
 	DEFINE_PARAMETERS(
-		(ParamFloat<px4::params::SIM_BARO_OFF_P>) _sim_baro_off_p,
-		(ParamFloat<px4::params::SIM_BARO_OFF_T>) _sim_baro_off_t
+		(ParamFloat<px4::params::SIM_BARO_OFF_P>) _param_sim_baro_off_p,
+		(ParamFloat<px4::params::SIM_BARO_OFF_T>) _param_sim_baro_off_t
 	)
 };

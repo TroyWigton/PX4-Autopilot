@@ -33,13 +33,17 @@
 
 #include "worker_thread.hpp"
 #include "accelerometer_calibration.h"
+#if defined(CONFIG_SENSORS_VEHICLE_AIRSPEED)
 #include "airspeed_calibration.h"
+#endif
 #include "calibration_routines.h"
 #include "baro_calibration.h"
 #include "esc_calibration.h"
 #include "gyro_calibration.h"
 #include "level_calibration.h"
+#if defined(CONFIG_SENSORS_VEHICLE_MAGNETOMETER)
 #include "mag_calibration.h"
+#endif
 #include "rc_calibration.h"
 
 #include <px4_platform_common/events.h>
@@ -70,6 +74,21 @@ void WorkerThread::startTask(Request request)
 
 	_request = request;
 
+	// Open before the thread starts, so a cancel Commander handles before the low priority thread runs reaches it
+	switch (_request) {
+	case Request::GyroCalibration:
+	case Request::MagCalibration:
+	case Request::AccelCalibration:
+	case Request::LevelCalibration:
+	case Request::AirspeedCalibration:
+	case Request::BaroCalibration:
+		calibrate_cancel_open();
+		break;
+
+	default:
+		break;
+	}
+
 	/* initialize low priority thread */
 	pthread_attr_t low_prio_attr;
 	pthread_attr_init(&low_prio_attr);
@@ -90,6 +109,7 @@ void WorkerThread::startTask(Request request)
 
 	} else {
 		PX4_ERR("Failed to start thread (%i)", ret);
+		calibrate_cancel_close();
 		_state.store((int)State::Finished);
 		_ret_value = ret;
 	}
@@ -111,9 +131,22 @@ void WorkerThread::threadEntry()
 		_ret_value = do_gyro_calibration(&_mavlink_log_pub);
 		break;
 
+#if defined(CONFIG_SENSORS_VEHICLE_MAGNETOMETER)
+
 	case Request::MagCalibration:
 		_ret_value = do_mag_calibration(&_mavlink_log_pub);
 		break;
+
+	case Request::MagCalibrationQuick:
+		_ret_value = do_mag_calibration_quick(&_mavlink_log_pub, _heading_radians, _latitude, _longitude);
+		break;
+#else
+
+	case Request::MagCalibration:
+	case Request::MagCalibrationQuick:
+		_ret_value = -1;
+		break;
+#endif
 
 	case Request::RCTrimCalibration:
 		_ret_value = do_trim_calibration(&_mavlink_log_pub);
@@ -131,16 +164,20 @@ void WorkerThread::threadEntry()
 		_ret_value = do_accel_calibration_quick(&_mavlink_log_pub);
 		break;
 
+#if defined(CONFIG_SENSORS_VEHICLE_AIRSPEED)
+
 	case Request::AirspeedCalibration:
 		_ret_value = do_airspeed_calibration(&_mavlink_log_pub);
 		break;
+#else
+
+	case Request::AirspeedCalibration:
+		_ret_value = -1;
+		break;
+#endif
 
 	case Request::ESCCalibration:
 		_ret_value = do_esc_calibration(&_mavlink_log_pub);
-		break;
-
-	case Request::MagCalibrationQuick:
-		_ret_value = do_mag_calibration_quick(&_mavlink_log_pub, _heading_radians, _latitude, _longitude);
 		break;
 
 	case Request::BaroCalibration:
@@ -149,6 +186,13 @@ void WorkerThread::threadEntry()
 
 	case Request::ParamLoadDefault:
 		_ret_value = param_load_default();
+
+		// blank storage (1) is not an error: all parameters were reset to defaults
+		if (_ret_value == 1) {
+			mavlink_log_warning(&_mavlink_log_pub, "Blank storage, parameters reset to default\t");
+			events::send(events::ID("commander_load_param_blank"), events::Log::Warning, "Blank storage, parameters reset to default");
+			_ret_value = 0;
+		}
 
 		if (_ret_value != 0) {
 			mavlink_log_critical(&_mavlink_log_pub, "Error loading settings\t");
@@ -169,7 +213,7 @@ void WorkerThread::threadEntry()
 
 	case Request::ParamResetAll:
 		param_reset_all();
-		_ret_value = 0;
+		_ret_value = param_save_default(true);
 		break;
 
 	case Request::ParamResetSensorFactory: {
@@ -177,7 +221,7 @@ void WorkerThread::threadEntry()
 			param_reset_specific(reset_cal, sizeof(reset_cal) / sizeof(reset_cal[0]));
 			_ret_value = param_save_default(true);
 #if defined(CONFIG_BOARDCTL_RESET)
-			px4_reboot_request(false, 400_ms);
+			px4_reboot_request(REBOOT_REQUEST, 400_ms);
 #endif // CONFIG_BOARDCTL_RESET
 			break;
 		}
@@ -189,10 +233,12 @@ void WorkerThread::threadEntry()
 				"COM_FLIGHT_UUID"
 			};
 			param_reset_excludes(exclude_list, sizeof(exclude_list) / sizeof(exclude_list[0]));
-			_ret_value = 0;
+			_ret_value = param_save_default(true);
 			break;
 		}
 	}
+
+	calibrate_cancel_close();
 
 	_state.store((int)State::Finished); // set this last to signal the main thread we're done
 }

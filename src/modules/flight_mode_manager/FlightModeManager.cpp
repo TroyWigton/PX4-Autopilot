@@ -33,10 +33,13 @@
 
 #include "FlightModeManager.hpp"
 
+#include <cmath>
 #include <lib/mathlib/mathlib.h>
 #include <lib/matrix/matrix/math.hpp>
 
 using namespace time_literals;
+
+ModuleBase::Descriptor FlightModeManager::desc{task_spawn, custom_command, print_usage};
 
 FlightModeManager::FlightModeManager() :
 	ModuleParams(nullptr),
@@ -65,14 +68,14 @@ FlightModeManager::~FlightModeManager()
 
 bool FlightModeManager::init()
 {
+	_vehicle_local_position_sub.set_interval_us(20_ms);
+	_time_stamp_last_loop = hrt_absolute_time();
+
 	if (!_vehicle_local_position_sub.registerCallback()) {
 		PX4_ERR("callback registration failed");
 		return false;
 	}
 
-	// limit to every other vehicle_local_position update (50 Hz)
-	_vehicle_local_position_sub.set_interval_us(20_ms);
-	_time_stamp_last_loop = hrt_absolute_time();
 	return true;
 }
 
@@ -80,7 +83,7 @@ void FlightModeManager::Run()
 {
 	if (should_exit()) {
 		_vehicle_local_position_sub.unregisterCallback();
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -196,6 +199,13 @@ void FlightModeManager::start_flight_task()
 		}
 	}
 
+	// position slow mode
+	if (_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_POSITION_SLOW) {
+		found_some_task = true;
+		FlightTaskError error = switchTask(FlightTaskIndex::ManualAccelerationSlow);
+		task_failure = error != FlightTaskError::NoError;
+	}
+
 	// Manual position control
 	if ((_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL) || task_failure) {
 		found_some_task = true;
@@ -204,10 +214,6 @@ void FlightModeManager::start_flight_task()
 		switch (_param_mpc_pos_mode.get()) {
 		case 0:
 			error = switchTask(FlightTaskIndex::ManualPosition);
-			break;
-
-		case 3:
-			error = switchTask(FlightTaskIndex::ManualPositionSmoothVel);
 			break;
 
 		case 4:
@@ -241,6 +247,17 @@ void FlightModeManager::start_flight_task()
 			error = switchTask(FlightTaskIndex::ManualAltitudeSmoothVel);
 			break;
 		}
+
+		task_failure = (error != FlightTaskError::NoError);
+		matching_task_running = matching_task_running && !task_failure;
+	}
+
+	// Altitude cruise
+	if (_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_ALTITUDE_CRUISE) {
+		found_some_task = true;
+		FlightTaskError error = FlightTaskError::NoError;
+
+		error = switchTask(FlightTaskIndex::AltitudeCruise);
 
 		task_failure = (error != FlightTaskError::NoError);
 		matching_task_running = matching_task_running && !task_failure;
@@ -308,7 +325,7 @@ void FlightModeManager::handleCommand()
 		if (_current_task.task) {
 			// check for other commands not related to task switching
 			if ((command.command == vehicle_command_s::VEHICLE_CMD_DO_CHANGE_SPEED)
-			    && (static_cast<uint8_t>(command.param1 + .5f) == vehicle_command_s::SPEED_TYPE_GROUNDSPEED)
+			    && (static_cast<uint8_t>(lroundf(command.param1)) == vehicle_command_s::SPEED_TYPE_GROUNDSPEED)
 			    && (command.param2 > 0.f)) {
 				_current_task.task->overrideCruiseSpeed(command.param2);
 			}
@@ -371,11 +388,9 @@ FlightTaskError FlightModeManager::switchTask(FlightTaskIndex new_task_index)
 
 	// Save current setpoints for the next FlightTask
 	trajectory_setpoint_s last_setpoint = FlightTask::empty_trajectory_setpoint;
-	ekf_reset_counters_s last_reset_counters{};
 
 	if (isAnyTaskActive()) {
 		last_setpoint = _current_task.task->getTrajectorySetpoint();
-		last_reset_counters = _current_task.task->getResetCounters();
 	}
 
 	if (_initTask(new_task_index)) {
@@ -396,7 +411,6 @@ FlightTaskError FlightModeManager::switchTask(FlightTaskIndex new_task_index)
 		return FlightTaskError::ActivationFailed;
 	}
 
-	_current_task.task->setResetCounters(last_reset_counters);
 	_command_failed = false;
 
 	return FlightTaskError::NoError;
@@ -414,26 +428,13 @@ FlightTaskError FlightModeManager::switchTask(int new_task_index)
 	return FlightTaskError::InvalidTask;
 }
 
-const char *FlightModeManager::errorToString(const FlightTaskError error)
-{
-	switch (error) {
-	case FlightTaskError::NoError: return "No Error";
-
-	case FlightTaskError::InvalidTask: return "Invalid Task";
-
-	case FlightTaskError::ActivationFailed: return "Activation Failed";
-	}
-
-	return "This error is not mapped to a string or is unknown.";
-}
-
 int FlightModeManager::task_spawn(int argc, char *argv[])
 {
 	FlightModeManager *instance = new FlightModeManager();
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init()) {
 			return PX4_OK;
@@ -444,8 +445,8 @@ int FlightModeManager::task_spawn(int argc, char *argv[])
 	}
 
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
@@ -491,5 +492,5 @@ and outputs setpoints for controllers.
 
 extern "C" __EXPORT int flight_mode_manager_main(int argc, char *argv[])
 {
-	return FlightModeManager::main(argc, argv);
+	return ModuleBase::main(FlightModeManager::desc, argc, argv);
 }

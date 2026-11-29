@@ -43,7 +43,10 @@
 #include <px4_platform_common/module_params.h>
 #include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
 #include <lib/airspeed/airspeed.h>
+#include <lib/sensor_calibration/DifferentialPressure.hpp>
+#include <lib/sensor_calibration/Utilities.hpp>
 #include <lib/systemlib/mavlink_log.h>
+#include <lib/mathlib/math/filter/AlphaFilter.hpp>
 
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
@@ -52,33 +55,39 @@
 #include <uORB/topics/airspeed_validated.h>
 #include <uORB/topics/estimator_selector_status.h>
 #include <uORB/topics/estimator_status.h>
+#include <uORB/topics/launch_detection_status.h>
 #include <uORB/topics/mavlink_log.h>
 #include <uORB/topics/parameter_update.h>
-#include <uORB/topics/position_setpoint.h>
+#include <uORB/topics/position_setpoint_triplet.h>
 #include <uORB/Publication.hpp>
 #include <uORB/PublicationMulti.hpp>
+#include <uORB/topics/tecs_status.h>
 #include <uORB/topics/vehicle_acceleration.h>
 #include <uORB/topics/vehicle_air_data.h>
 #include <uORB/topics/vehicle_attitude.h>
 #include <uORB/topics/vehicle_land_detected.h>
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_status.h>
-#include <uORB/topics/vtol_vehicle_status.h>
+#include <uORB/topics/vehicle_rates_setpoint.h>
 #include <uORB/topics/airspeed_wind.h>
+#include <uORB/topics/flight_phase_estimation.h>
 
 using namespace time_literals;
 
 static constexpr uint32_t SCHEDULE_INTERVAL{100_ms};	/**< The schedule interval in usec (10 Hz) */
+static constexpr hrt_abstime _kThrottleFilterTimeConstant{500_ms};
 
 using matrix::Dcmf;
 using matrix::Quatf;
 using matrix::Vector2f;
 using matrix::Vector3f;
 
-class AirspeedModule : public ModuleBase<AirspeedModule>, public ModuleParams,
+class AirspeedModule : public ModuleBase, public ModuleParams,
 	public px4::ScheduledWorkItem
 {
 public:
+
+	static Descriptor desc;
 
 	AirspeedModule();
 
@@ -97,13 +106,14 @@ private:
 
 	void Run() override;
 
-	static constexpr int MAX_NUM_AIRSPEED_SENSORS = 3; /**< Support max 3 airspeed sensors */
-	enum airspeed_index {
-		DISABLED_INDEX = -1,
-		GROUND_MINUS_WIND_INDEX,
-		FIRST_SENSOR_INDEX,
-		SECOND_SENSOR_INDEX,
-		THIRD_SENSOR_INDEX
+	static constexpr int MAX_NUM_AIRSPEED_SENSORS = calibration::DifferentialPressure::MAX_SENSOR_COUNT;
+	enum class AirspeedSource : int {
+		DISABLED = -1,
+		GROUND_MINUS_WIND,
+		SENSOR_1,
+		SENSOR_2,
+		SENSOR_3,
+		SYNTHETIC
 	};
 
 	uORB::Publication<airspeed_validated_s> _airspeed_validated_pub {ORB_ID(airspeed_validated)};			/**< airspeed validated topic*/
@@ -112,6 +122,7 @@ private:
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 
+	uORB::Subscription _tecs_status_sub{ORB_ID(tecs_status)};
 	uORB::Subscription _estimator_selector_status_sub{ORB_ID(estimator_selector_status)};
 	uORB::Subscription _estimator_status_sub{ORB_ID(estimator_status)};
 	uORB::Subscription _vehicle_acceleration_sub{ORB_ID(vehicle_acceleration)};
@@ -120,19 +131,21 @@ private:
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
 	uORB::Subscription _vehicle_local_position_sub{ORB_ID(vehicle_local_position)};
 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
-	uORB::Subscription _vtol_vehicle_status_sub{ORB_ID(vtol_vehicle_status)};
-	uORB::Subscription _position_setpoint_sub{ORB_ID(position_setpoint)};
+	uORB::Subscription _vehicle_rates_setpoint_sub{ORB_ID(vehicle_rates_setpoint)};
+	uORB::Subscription _position_setpoint_triplet_sub{ORB_ID(position_setpoint_triplet)};
+	uORB::Subscription _launch_detection_status_sub{ORB_ID(launch_detection_status)};
 	uORB::SubscriptionMultiArray<airspeed_s, MAX_NUM_AIRSPEED_SENSORS> _airspeed_subs{ORB_ID::airspeed};
+	uORB::SubscriptionData<flight_phase_estimation_s> _flight_phase_estimation_sub{ORB_ID(flight_phase_estimation)};
 
 
+	tecs_status_s _tecs_status {};
 	estimator_status_s _estimator_status {};
 	vehicle_acceleration_s _accel {};
 	vehicle_air_data_s _vehicle_air_data {};
 	vehicle_land_detected_s _vehicle_land_detected {};
 	vehicle_local_position_s _vehicle_local_position {};
 	vehicle_status_s _vehicle_status {};
-	vtol_vehicle_status_s _vtol_vehicle_status {};
-	position_setpoint_s _position_setpoint {};
+	position_setpoint_triplet_s _position_setpoint_triplet {};
 
 	WindEstimator	_wind_estimator_sideslip; /**< wind estimator instance only fusing sideslip */
 	airspeed_wind_s _wind_estimate_sideslip {}; /**< wind estimate message for wind estimator instance only fusing sideslip */
@@ -143,10 +156,10 @@ private:
 
 	matrix::Quatf _q_att;
 	hrt_abstime _time_now_usec{0};
-	int _valid_airspeed_index{-2}; /**< index of currently chosen (valid) airspeed sensor */
-	int _prev_airspeed_index{-2}; /**< previously chosen airspeed sensor index */
+	AirspeedSource _valid_airspeed_src{AirspeedSource::DISABLED};
+	AirspeedSource _prev_airspeed_src{AirspeedSource::DISABLED};
 	bool _initialized{false}; /**< module initialized*/
-	bool _vehicle_local_position_valid{false}; /**< local position (from GPS) valid */
+	bool _gnss_lpos_valid{false}; /**< local position (from GNSS) valid */
 	bool _in_takeoff_situation{true}; /**< in takeoff situation (defined as not yet stall speed reached) */
 	float _ground_minus_wind_TAS{NAN}; /**< true airspeed from groundspeed minus windspeed */
 	float _ground_minus_wind_CAS{NAN}; /**< calibrated airspeed from groundspeed minus windspeed */
@@ -158,51 +171,106 @@ private:
 
 	float _param_airspeed_scale[MAX_NUM_AIRSPEED_SENSORS] {}; /** array to save the airspeed scale params in */
 
+	uint32_t _airspeed_device_id[MAX_NUM_AIRSPEED_SENSORS] {}; /**< device id of the sensor publishing on each instance */
+
+	/**
+	 * ASPD_* configuration index used by validator i.
+	 *
+	 * Sensor instance order can change after a reboot. Use the sensor calibration entry
+	 * (CAL_DPRESn_ID) to find ASPD_SCALE_n and ASPD_PRIMARY.
+	 * If no calibration is available, use the sensor instance index.
+	 */
+	int _config_index[MAX_NUM_AIRSPEED_SENSORS] {0, 1, 2};
+
+	void resolve_sensor_indices();
+
+	/**
+	 * Validator of the connected sensor configured as ASPD_PRIMARY, or -1 if none is connected.
+	 */
+	int primary_validator_index() const
+	{
+		const int configured = _param_aspd_primary.get() - 1;
+
+		if ((configured < 0) || (configured >= MAX_NUM_AIRSPEED_SENSORS)) {
+			return -1;
+		}
+
+		// only connected instances
+		for (int i = 0; i < _number_of_airspeed_sensors; i++) {
+			if (_config_index[i] == configured) {
+				return i;
+			}
+		}
+
+		return -1;
+	}
+
+
 	enum CheckTypeBits {
 		CHECK_TYPE_ONLY_DATA_MISSING_BIT = (1 << 0),
 		CHECK_TYPE_DATA_STUCK_BIT = (1 << 1),
 		CHECK_TYPE_INNOVATION_BIT = (1 << 2),
-		CHECK_TYPE_LOAD_FACTOR_BIT = (1 << 3)
+		CHECK_TYPE_LOAD_FACTOR_BIT = (1 << 3),
+		CHECK_TYPE_FIRST_PRINCIPLE_BIT = (1 << 4)
 	};
+
+
+	param_t _param_handle_pitch_sp_offset{PARAM_INVALID};
+	float _param_pitch_sp_offset{0.0f};
+	param_t _param_handle_fw_thr_max{PARAM_INVALID};
+	float _param_fw_thr_max{0.0f};
+
+	AlphaFilter<float> _throttle_filtered{_kThrottleFilterTimeConstant};
+	uint64_t _t_last_throttle_fw{0};
 
 	DEFINE_PARAMETERS(
 		(ParamFloat<px4::params::ASPD_WIND_NSD>) _param_aspd_wind_nsd,
-		(ParamFloat<px4::params::ASPD_SCALE_NSD>) _param_aspd_scale_nsd,
-		(ParamFloat<px4::params::ASPD_TAS_NOISE>) _param_west_tas_noise,
-		(ParamFloat<px4::params::ASPD_BETA_NOISE>) _param_west_beta_noise,
-		(ParamInt<px4::params::ASPD_TAS_GATE>) _param_west_tas_gate,
-		(ParamInt<px4::params::ASPD_BETA_GATE>) _param_west_beta_gate,
+		(ParamFloat<px4::params::ASPD_TAS_NOISE>) _param_aspd_tas_noise,
 		(ParamInt<px4::params::ASPD_SCALE_APPLY>) _param_aspd_scale_apply,
-		(ParamFloat<px4::params::ASPD_SCALE_1>) _param_airspeed_scale_1,
-		(ParamFloat<px4::params::ASPD_SCALE_2>) _param_airspeed_scale_2,
-		(ParamFloat<px4::params::ASPD_SCALE_3>) _param_airspeed_scale_3,
-		(ParamInt<px4::params::ASPD_PRIMARY>) _param_airspeed_primary_index,
-		(ParamInt<px4::params::ASPD_DO_CHECKS>) _param_airspeed_checks_on,
-		(ParamInt<px4::params::ASPD_FALLBACK_GW>) _param_airspeed_fallback_gw,
+		(ParamFloat<px4::params::ASPD_SCALE_1>) _param_aspd_scale_1,
+		(ParamFloat<px4::params::ASPD_SCALE_2>) _param_aspd_scale_2,
+		(ParamFloat<px4::params::ASPD_SCALE_3>) _param_aspd_scale_3,
+		(ParamInt<px4::params::ASPD_PRIMARY>) _param_aspd_primary,
+		(ParamInt<px4::params::ASPD_DO_CHECKS>) _param_aspd_do_checks,
+		(ParamInt<px4::params::ASPD_FALLBACK>) _param_aspd_fallback,
 
-		(ParamFloat<px4::params::ASPD_FS_INNOV>) _tas_innov_threshold, /**< innovation check threshold */
-		(ParamFloat<px4::params::ASPD_FS_INTEG>) _tas_innov_integ_threshold, /**< innovation check integrator threshold */
-		(ParamInt<px4::params::ASPD_FS_T_STOP>) _checks_fail_delay, /**< delay to declare airspeed invalid */
-		(ParamInt<px4::params::ASPD_FS_T_START>) _checks_clear_delay, /**<  delay to declare airspeed valid again */
+		(ParamFloat<px4::params::ASPD_FS_INNOV>) _param_aspd_fs_innov, /**< innovation check threshold */
+		(ParamFloat<px4::params::ASPD_FS_INTEG>) _param_aspd_fs_integ, /**< innovation check integrator threshold */
+		(ParamFloat<px4::params::ASPD_FS_T_STOP>) _param_aspd_fs_t_stop, /**< delay to declare airspeed invalid */
+		(ParamFloat<px4::params::ASPD_FS_T_START>) _param_aspd_fs_t_start, /**<  delay to declare airspeed valid again */
 
+		(ParamFloat<px4::params::ASPD_WERR_THR>) _param_aspd_werr_thr,
+		(ParamFloat<px4::params::ASPD_FP_T_WINDOW>) _param_aspd_fp_t_window,
+
+		// external parameters
 		(ParamFloat<px4::params::FW_AIRSPD_STALL>) _param_fw_airspd_stall,
-		(ParamFloat<px4::params::ASPD_WERR_THR>) _param_wind_sigma_max_synth_tas
+		(ParamFloat<px4::params::FW_AIRSPD_MIN>) _param_fw_airspd_min,
+		(ParamFloat<px4::params::FW_AIRSPD_TRIM>) _param_fw_airspd_trim,
+		(ParamFloat<px4::params::FW_AIRSPD_MAX>) _param_fw_airspd_max,
+		(ParamFloat<px4::params::FW_THR_ASPD_MIN>) _param_fw_thr_aspd_min,
+		(ParamFloat<px4::params::FW_THR_TRIM>) _param_fw_thr_trim,
+		(ParamFloat<px4::params::FW_THR_ASPD_MAX>) _param_fw_thr_aspd_max
 	)
 
-	void 		init(); 	/**< initialization of the airspeed validator instances */
-	void 		check_for_connected_airspeed_sensors(); /**< check for airspeed sensors (airspeed topics) and get _number_of_airspeed_sensors */
-	void		update_params(); /**< update parameters */
-	void 		poll_topics(); /**< poll all topics required beside airspeed (e.g. current temperature) */
-	void 		update_wind_estimator_sideslip(); /**< update the wind estimator instance only fusing sideslip */
-	void		update_ground_minus_wind_airspeed(); /**< update airspeed estimate based on groundspeed minus windspeed */
-	void 		select_airspeed_and_publish(); /**< select airspeed sensor (or groundspeed-windspeed) */
-
+	void init(); 	/**< initialization of the airspeed validator instances */
+	void check_for_connected_airspeed_sensors(); /**< check for airspeed sensors (airspeed topics) and get _number_of_airspeed_sensors */
+	void update_params(); /**< update parameters */
+	void poll_topics(); /**< poll all topics required beside airspeed (e.g. current temperature) */
+	void update_wind_estimator_sideslip(); /**< update the wind estimator instance only fusing sideslip */
+	void update_ground_minus_wind_airspeed(); /**< update airspeed estimate based on groundspeed minus windspeed */
+	void select_airspeed_and_publish(); /**< select airspeed sensor (or groundspeed-windspeed) */
+	float get_synthetic_airspeed(float throttle);
+	void update_throttle_filter(hrt_abstime t_now);
 };
+
+ModuleBase::Descriptor AirspeedModule::desc{task_spawn, custom_command, print_usage};
 
 AirspeedModule::AirspeedModule():
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers)
 {
+	_param_handle_pitch_sp_offset = param_find("FW_PSP_OFF");
+	_param_handle_fw_thr_max = param_find("FW_THR_MAX");
 	// initialise parameters
 	update_params();
 
@@ -230,10 +298,10 @@ AirspeedModule::task_spawn(int argc, char *argv[])
 		return PX4_ERROR;
 	}
 
-	_object.store(dev);
+	desc.object.store(dev);
 
 	dev->ScheduleOnInterval(SCHEDULE_INTERVAL, 10000);
-	_task_id = task_id_is_work_queue;
+	desc.task_id = task_id_is_work_queue;
 	return PX4_OK;
 
 }
@@ -242,28 +310,44 @@ AirspeedModule::init()
 {
 	check_for_connected_airspeed_sensors();
 
-	// Set the default sensor
-	if (_param_airspeed_primary_index.get() > _number_of_airspeed_sensors) {
-		// constrain the index to the number of sensors connected
-		_valid_airspeed_index = math::min(_param_airspeed_primary_index.get(), _number_of_airspeed_sensors);
+	// Read the device ID of every connected sensor before selecting one.
+	for (int i = 0; i < _number_of_airspeed_sensors; i++) {
+		airspeed_s airspeed;
 
-		if (_number_of_airspeed_sensors == 0) {
-			mavlink_log_info(&_mavlink_log_pub, "No airspeed sensor detected. Switch to non-airspeed mode.\t");
-			events::send(events::ID("airspeed_selector_switch"), events::Log::Info,
-				     "No airspeed sensor detected, switching to non-airspeed mode");
-
-		} else {
-			mavlink_log_info(&_mavlink_log_pub, "Primary airspeed index bigger than number connected sensors. Take last sensor.\t");
-			events::send(events::ID("airspeed_selector_prim_too_high"), events::Log::Info,
-				     "Primary airspeed index bigger than number connected sensors, taking last sensor");
+		if (_airspeed_subs[i].copy(&airspeed)) {
+			_airspeed_device_id[i] = airspeed.device_id;
 		}
-
-	} else {
-		// set index to the one provided in the parameter ASPD_PRIMARY
-		_valid_airspeed_index =	_param_airspeed_primary_index.get();
 	}
 
-	_prev_airspeed_index = _valid_airspeed_index; // used to detect a sensor switching
+	resolve_sensor_indices();
+
+	// Set the default sensor
+	const int32_t primary_param = _param_aspd_primary.get();
+	const bool sensor_configured = (primary_param >= 1) && (primary_param <= MAX_NUM_AIRSPEED_SENSORS);
+	const int primary = primary_validator_index();
+
+	if (!sensor_configured) {
+		// groundspeed-windspeed, synthetic or disabled
+		_valid_airspeed_src = static_cast<AirspeedSource>(primary_param);
+
+	} else if (primary >= 0) {
+		_valid_airspeed_src = static_cast<AirspeedSource>(primary + 1);
+
+	} else if (_number_of_airspeed_sensors == 0) {
+		_valid_airspeed_src = AirspeedSource::GROUND_MINUS_WIND;
+		mavlink_log_info(&_mavlink_log_pub, "No airspeed sensor detected. Switch to non-airspeed mode.\t");
+		events::send(events::ID("airspeed_selector_switch"), events::Log::Info,
+			     "No airspeed sensor detected, switching to non-airspeed mode");
+
+	} else {
+		// the configured primary is not connected, take the last connected sensor
+		_valid_airspeed_src = static_cast<AirspeedSource>(_number_of_airspeed_sensors);
+		mavlink_log_info(&_mavlink_log_pub, "Primary airspeed sensor not connected. Take last sensor.\t");
+		events::send(events::ID("airspeed_selector_prim_too_high"), events::Log::Info,
+			     "Primary airspeed sensor not connected, taking last sensor");
+	}
+
+	_prev_airspeed_src = _valid_airspeed_src;
 }
 
 void
@@ -272,11 +356,15 @@ AirspeedModule::check_for_connected_airspeed_sensors()
 	// check for new connected airspeed sensor
 	int detected_airspeed_sensors = 0;
 
-	if (_param_airspeed_primary_index.get() > 0) {
+	if (_param_aspd_primary.get() > 0 && _param_aspd_primary.get() <= MAX_NUM_AIRSPEED_SENSORS) {
 
 		for (int i = 0; i < _airspeed_subs.size(); i++) {
 			if (!_airspeed_subs[i].advertised()) {
 				break;
+			}
+
+			if (i >= _number_of_airspeed_sensors) {
+				_time_last_airspeed_update[i] = _time_now_usec; // newly detected: start stale-data timeout now
 			}
 
 			detected_airspeed_sensors = i + 1;
@@ -308,8 +396,8 @@ AirspeedModule::Run()
 		init(); // initialize airspeed validator instances
 
 		for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
-			_airspeed_validator[i].set_CAS_scale_validated(_param_airspeed_scale[i]);
-			_airspeed_validator[i].set_scale_init(_param_airspeed_scale[i]);
+			_airspeed_validator[i].set_CAS_scale_validated(_param_airspeed_scale[_config_index[i]]);
+			_airspeed_validator[i].set_scale_init(_param_airspeed_scale[_config_index[i]]);
 		}
 
 		_initialized = true;
@@ -331,6 +419,7 @@ AirspeedModule::Run()
 	poll_topics();
 	update_wind_estimator_sideslip();
 	update_ground_minus_wind_airspeed();
+	update_throttle_filter(_time_now_usec);
 
 	if (_number_of_airspeed_sensors > 0) {
 
@@ -338,7 +427,7 @@ AirspeedModule::Run()
 		// and wind estimate isn't accurate anymore. Even better would be to have a reliable "ground_contact" detection
 		// for fixed-wing landings.
 		const bool in_air_fixed_wing = !_vehicle_land_detected.landed &&
-					       _position_setpoint.type != position_setpoint_s::SETPOINT_TYPE_LAND &&
+					       _position_setpoint_triplet.current.type != position_setpoint_s::SETPOINT_TYPE_LAND &&
 					       _vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING;
 
 		const matrix::Vector3f vI(_vehicle_local_position.vx, _vehicle_local_position.vy, _vehicle_local_position.vz);
@@ -347,14 +436,18 @@ AirspeedModule::Run()
 		struct airspeed_validator_update_data input_data = {};
 		input_data.timestamp = _time_now_usec;
 		input_data.ground_velocity = vI;
-		input_data.lpos_valid = _vehicle_local_position_valid;
+		input_data.gnss_valid = _gnss_lpos_valid;
 		input_data.lpos_evh = _vehicle_local_position.evh;
 		input_data.lpos_evv = _vehicle_local_position.evv;
 		input_data.q_att = _q_att;
 		input_data.air_pressure_pa = _vehicle_air_data.baro_pressure_pa;
 		input_data.accel_z = _accel.xyz[2];
+		input_data.ground_contact = _vehicle_land_detected.ground_contact;
 		input_data.vel_test_ratio = _estimator_status.vel_test_ratio;
-		input_data.mag_test_ratio = _estimator_status.mag_test_ratio;
+		input_data.hdg_test_ratio = _estimator_status.hdg_test_ratio;
+		input_data.tecs_timestamp = _tecs_status.timestamp;
+		input_data.fixed_wing_throttle_filtered = _throttle_filtered.getState();
+		input_data.fixed_wing_tecs_throttle_trim = _tecs_status.throttle_trim;
 
 		// iterate through all airspeed sensors, poll new data from them and update their validators
 		for (int i = 0; i < _number_of_airspeed_sensors; i++) {
@@ -364,21 +457,32 @@ AirspeedModule::Run()
 
 			if (_airspeed_subs[i].update(&airspeed_raw)) {
 
+				if (_airspeed_device_id[i] != airspeed_raw.device_id) {
+					_airspeed_device_id[i] = airspeed_raw.device_id;
+					resolve_sensor_indices();
+				}
+
 				input_data.airspeed_indicated_raw = airspeed_raw.indicated_airspeed_m_s;
 				input_data.airspeed_true_raw = airspeed_raw.true_airspeed_m_s;
 				input_data.airspeed_timestamp = airspeed_raw.timestamp;
-				input_data.air_temperature_celsius = airspeed_raw.air_temperature_celsius;
+				input_data.air_temperature_celsius = _vehicle_air_data.ambient_temperature;
 
-				// takeoff situation is active from start till one of the sensors' IAS or groundspeed_CAS is above stall speed
-				if (_in_takeoff_situation &&
-				    (airspeed_raw.indicated_airspeed_m_s > _param_fw_airspd_stall.get() ||
-				     (PX4_ISFINITE(_ground_minus_wind_CAS) && _ground_minus_wind_CAS > _param_fw_airspd_stall.get()))) {
-					_in_takeoff_situation = false;
-				}
+				if (_in_takeoff_situation) {
+					// set flag to false if either speed is above stall speed,
+					// or launch detection + land detection indicate flying
+					const bool speed_above_stall = _airspeed_validator[i].get_CAS() > _param_fw_airspd_stall.get()
+								       || (PX4_ISFINITE(_ground_minus_wind_CAS) && _ground_minus_wind_CAS > _param_fw_airspd_stall.get());
 
-				// reset takeoff_situation to true when not in air and not in fixed-wing mode
-				if (!in_air_fixed_wing) {
-					_in_takeoff_situation = true;
+					launch_detection_status_s launch_detection_status{};
+					_launch_detection_status_sub.copy(&launch_detection_status);
+					const bool launch_detection_flying = launch_detection_status.launch_detection_state ==
+									     launch_detection_status_s::STATE_FLYING
+									     && !_vehicle_land_detected.landed;
+					_in_takeoff_situation = !(speed_above_stall || launch_detection_flying);
+
+				} else {
+					// reset takeoff_situation to true when not in air and not in fixed-wing mode
+					_in_takeoff_situation = !in_air_fixed_wing;
 				}
 
 				input_data.in_fixed_wing_flight = (in_air_fixed_wing && !_in_takeoff_situation);
@@ -396,33 +500,39 @@ AirspeedModule::Run()
 
 			// save estimated airspeed scale after disarm if airspeed is valid and scale has changed
 			if (!armed && _armed_prev) {
-				if (_param_aspd_scale_apply.get() > 0 && _airspeed_validator[i].get_airspeed_valid()
-				    && fabsf(_airspeed_validator[i].get_CAS_scale_validated() - _param_airspeed_scale[i]) > FLT_EPSILON) {
+				const int scale_index = _config_index[i];
+				const float scale_change_threshold = _param_airspeed_scale[scale_index] * 0.03f; // 3% relative change threshold
 
-					mavlink_log_info(&_mavlink_log_pub, "Airspeed sensor Nr. %d ASPD_SCALE updated: %.4f --> %.4f", i + 1,
-							 (double)_param_airspeed_scale[i],
+				if (_param_aspd_scale_apply.get() > 0 && _airspeed_validator[i].get_airspeed_valid()
+				    && fabsf(_airspeed_validator[i].get_CAS_scale_validated() - _param_airspeed_scale[scale_index]) >
+				    scale_change_threshold) {
+
+
+					mavlink_log_info(&_mavlink_log_pub, "Airspeed sensor Nr. %d: ASPD_SCALE_%d updated: %.4f --> %.4f",
+							 i + 1, scale_index + 1,
+							 (double)_param_airspeed_scale[scale_index],
 							 (double)_airspeed_validator[i].get_CAS_scale_validated());
 
-					switch (i) {
+					switch (scale_index) {
 					case 0:
-						_param_airspeed_scale_1.set(_airspeed_validator[i].get_CAS_scale_validated());
-						_param_airspeed_scale_1.commit_no_notification();
+						_param_aspd_scale_1.set(_airspeed_validator[i].get_CAS_scale_validated());
+						_param_aspd_scale_1.commit_no_notification();
 						break;
 
 					case 1:
-						_param_airspeed_scale_2.set(_airspeed_validator[i].get_CAS_scale_validated());
-						_param_airspeed_scale_2.commit_no_notification();
+						_param_aspd_scale_2.set(_airspeed_validator[i].get_CAS_scale_validated());
+						_param_aspd_scale_2.commit_no_notification();
 						break;
 
 					case 2:
-						_param_airspeed_scale_3.set(_airspeed_validator[i].get_CAS_scale_validated());
-						_param_airspeed_scale_3.commit_no_notification();
+						_param_aspd_scale_3.set(_airspeed_validator[i].get_CAS_scale_validated());
+						_param_aspd_scale_3.commit_no_notification();
 						break;
 					}
 
 				}
 
-				_airspeed_validator[i].set_scale_init(_param_airspeed_scale[i]);
+				_airspeed_validator[i].set_scale_init(_param_airspeed_scale[_config_index[i]]);
 			}
 		}
 	}
@@ -434,7 +544,7 @@ AirspeedModule::Run()
 	perf_end(_perf_elapsed);
 
 	if (should_exit()) {
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 	}
 }
 
@@ -442,40 +552,123 @@ void AirspeedModule::update_params()
 {
 	updateParams();
 
-	_param_airspeed_scale[0] = _param_airspeed_scale_1.get();
-	_param_airspeed_scale[1] = _param_airspeed_scale_2.get();
-	_param_airspeed_scale[2] = _param_airspeed_scale_3.get();
+	if (_param_handle_pitch_sp_offset != PARAM_INVALID) {
+		param_get(_param_handle_pitch_sp_offset, &_param_pitch_sp_offset);
+	}
+
+	if (_param_handle_fw_thr_max != PARAM_INVALID) {
+		param_get(_param_handle_fw_thr_max, &_param_fw_thr_max);
+	}
+
+	const float prev_scale[MAX_NUM_AIRSPEED_SENSORS] = {
+		_param_airspeed_scale[0],
+		_param_airspeed_scale[1],
+		_param_airspeed_scale[2]
+	};
+
+	_param_airspeed_scale[0] = _param_aspd_scale_1.get();
+	_param_airspeed_scale[1] = _param_aspd_scale_2.get();
+	_param_airspeed_scale[2] = _param_aspd_scale_3.get();
+
+	resolve_sensor_indices();
+
+	for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
+		const int scale_index = _config_index[i];
+
+		if (fabsf(_param_airspeed_scale[scale_index] - prev_scale[scale_index]) > FLT_EPSILON) {
+			_airspeed_validator[i].set_scale_init(_param_airspeed_scale[scale_index]);
+			_airspeed_validator[i].reset_scale_estimator();
+			_airspeed_validator[i].set_CAS_scale_validated(_param_airspeed_scale[scale_index]);
+		}
+	}
 
 	_wind_estimator_sideslip.set_wind_process_noise_spectral_density(_param_aspd_wind_nsd.get());
-	_wind_estimator_sideslip.set_tas_scale_process_noise_spectral_density(_param_aspd_scale_nsd.get());
-	_wind_estimator_sideslip.set_tas_noise(_param_west_tas_noise.get());
-	_wind_estimator_sideslip.set_beta_noise(_param_west_beta_noise.get());
-	_wind_estimator_sideslip.set_tas_gate(_param_west_tas_gate.get());
-	_wind_estimator_sideslip.set_beta_gate(_param_west_beta_gate.get());
 
 	for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
 		_airspeed_validator[i].set_wind_estimator_wind_process_noise_spectral_density(_param_aspd_wind_nsd.get());
-		_airspeed_validator[i].set_wind_estimator_tas_scale_process_noise_spectral_density(_param_aspd_scale_nsd.get());
-		_airspeed_validator[i].set_wind_estimator_tas_noise(_param_west_tas_noise.get());
-		_airspeed_validator[i].set_wind_estimator_beta_noise(_param_west_beta_noise.get());
-		_airspeed_validator[i].set_wind_estimator_tas_gate(_param_west_tas_gate.get());
-		_airspeed_validator[i].set_wind_estimator_beta_gate(_param_west_beta_gate.get());
+		_airspeed_validator[i].set_wind_estimator_tas_noise(_param_aspd_tas_noise.get());
 
 		_airspeed_validator[i].set_tas_scale_apply(_param_aspd_scale_apply.get());
-		_airspeed_validator[i].set_wind_estimator_tas_scale_init(_param_airspeed_scale[i]);
+		_airspeed_validator[i].set_wind_estimator_tas_scale_init(_param_airspeed_scale[_config_index[i]]);
 
-		_airspeed_validator[i].set_tas_innov_threshold(_tas_innov_threshold.get());
-		_airspeed_validator[i].set_tas_innov_integ_threshold(_tas_innov_integ_threshold.get());
-		_airspeed_validator[i].set_checks_fail_delay(_checks_fail_delay.get());
-		_airspeed_validator[i].set_checks_clear_delay(_checks_clear_delay.get());
+		_airspeed_validator[i].set_tas_innov_threshold(_param_aspd_fs_innov.get());
+		_airspeed_validator[i].set_tas_innov_integ_threshold(_param_aspd_fs_integ.get());
+		_airspeed_validator[i].set_checks_fail_delay(_param_aspd_fs_t_stop.get());
+		_airspeed_validator[i].set_checks_clear_delay(_param_aspd_fs_t_start.get());
 		_airspeed_validator[i].set_airspeed_stall(_param_fw_airspd_stall.get());
 
-		_airspeed_validator[i].set_enable_data_stuck_check(_param_airspeed_checks_on.get() &
+		_airspeed_validator[i].set_enable_data_stuck_check(_param_aspd_do_checks.get() &
 				CheckTypeBits::CHECK_TYPE_DATA_STUCK_BIT);
-		_airspeed_validator[i].set_enable_innovation_check(_param_airspeed_checks_on.get() &
+		_airspeed_validator[i].set_enable_innovation_check(_param_aspd_do_checks.get() &
 				CheckTypeBits::CHECK_TYPE_INNOVATION_BIT);
-		_airspeed_validator[i].set_enable_load_factor_check(_param_airspeed_checks_on.get() &
+		_airspeed_validator[i].set_enable_load_factor_check(_param_aspd_do_checks.get() &
 				CheckTypeBits::CHECK_TYPE_LOAD_FACTOR_BIT);
+		_airspeed_validator[i].set_enable_first_principle_check(_param_aspd_do_checks.get() &
+				CheckTypeBits::CHECK_TYPE_FIRST_PRINCIPLE_BIT);
+		_airspeed_validator[i].set_psp_off_param(math::radians(_param_pitch_sp_offset));
+		_airspeed_validator[i].set_throttle_max_param(_param_fw_thr_max);
+		_airspeed_validator[i].set_fp_t_window(_param_aspd_fp_t_window.get());
+	}
+}
+
+void AirspeedModule::resolve_sensor_indices()
+{
+	// Recomputed from scratch whenever a sensor appears or changes, so the result does not
+	// depend on the order the sensors showed up in.
+	int new_index[MAX_NUM_AIRSPEED_SENSORS];
+	bool taken[MAX_NUM_AIRSPEED_SENSORS] {};
+
+	for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
+		new_index[i] = -1;
+	}
+
+	// index is determined by the CAL_DPRESi enumeration
+	for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
+		if (_airspeed_device_id[i] == 0) {
+			continue;
+		}
+
+		const int8_t slot = calibration::FindCurrentCalibrationIndex(
+					    calibration::DifferentialPressure::SensorString(), _airspeed_device_id[i]);
+
+		if ((slot >= 0) && (slot < MAX_NUM_AIRSPEED_SENSORS) && !taken[slot]) {
+			new_index[i] = slot;
+			taken[slot] = true;
+		}
+	}
+
+	// uncalibrated sensors fill whatever is left
+	for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
+		if (new_index[i] >= 0) {
+			continue;
+		}
+
+		if (!taken[i]) {
+			new_index[i] = i;
+			taken[i] = true;
+			continue;
+		}
+
+		for (int candidate = 0; candidate < MAX_NUM_AIRSPEED_SENSORS; candidate++) {
+			if (!taken[candidate]) {
+				new_index[i] = candidate;
+				taken[candidate] = true;
+				break;
+			}
+		}
+	}
+
+	for (int i = 0; i < MAX_NUM_AIRSPEED_SENSORS; i++) {
+		if ((new_index[i] < 0) || (new_index[i] == _config_index[i])) {
+			continue;
+		}
+
+		_config_index[i] = new_index[i];
+
+		_airspeed_validator[i].set_scale_init(_param_airspeed_scale[new_index[i]]);
+		_airspeed_validator[i].reset_scale_estimator();
+		_airspeed_validator[i].set_CAS_scale_validated(_param_airspeed_scale[new_index[i]]);
+		_airspeed_validator[i].set_wind_estimator_tas_scale_init(_param_airspeed_scale[new_index[i]]);
 	}
 }
 
@@ -497,9 +690,10 @@ void AirspeedModule::poll_topics()
 	_vehicle_air_data_sub.update(&_vehicle_air_data);
 	_vehicle_land_detected_sub.update(&_vehicle_land_detected);
 	_vehicle_status_sub.update(&_vehicle_status);
-	_vtol_vehicle_status_sub.update(&_vtol_vehicle_status);
 	_vehicle_local_position_sub.update(&_vehicle_local_position);
-	_position_setpoint_sub.update(&_position_setpoint);
+	_position_setpoint_triplet_sub.update(&_position_setpoint_triplet);
+
+	_tecs_status_sub.update(&_tecs_status);
 
 	if (_vehicle_attitude_sub.updated()) {
 		vehicle_attitude_s vehicle_attitude;
@@ -515,10 +709,11 @@ void AirspeedModule::poll_topics()
 		}
 	}
 
-	_vehicle_local_position_valid = (_time_now_usec - _vehicle_local_position.timestamp < 1_s)
-					&& (_vehicle_local_position.timestamp > 0)
-					&& _vehicle_local_position.v_xy_valid
-					&& !_vehicle_local_position.dead_reckoning;
+	_gnss_lpos_valid = (_time_now_usec - _vehicle_local_position.timestamp < 1_s)
+			   && (_vehicle_local_position.timestamp > 0)
+			   && _vehicle_local_position.v_xy_valid
+			   && (_estimator_status.control_mode_flags & (1 << estimator_status_s::CS_GNSS_POS)
+			       || _estimator_status.control_mode_flags & (static_cast<uint64_t>(1) << estimator_status_s::CS_GNSS_VEL));
 }
 
 void AirspeedModule::update_wind_estimator_sideslip()
@@ -526,7 +721,7 @@ void AirspeedModule::update_wind_estimator_sideslip()
 	// update wind and airspeed estimator
 	_wind_estimator_sideslip.update(_time_now_usec);
 
-	if (_vehicle_local_position_valid
+	if (_gnss_lpos_valid
 	    && _vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING
 	    && !_vehicle_land_detected.landed) {
 		Vector3f vI(_vehicle_local_position.vx, _vehicle_local_position.vy, _vehicle_local_position.vz);
@@ -554,7 +749,7 @@ void AirspeedModule::update_ground_minus_wind_airspeed()
 {
 	const float wind_uncertainty = sqrtf(_wind_estimate_sideslip.variance_north + _wind_estimate_sideslip.variance_east);
 
-	if (_wind_estimator_sideslip.is_estimate_valid() && wind_uncertainty < _param_wind_sigma_max_synth_tas.get()) {
+	if (_wind_estimator_sideslip.is_estimate_valid() && wind_uncertainty < _param_aspd_werr_thr.get()) {
 		// calculate airspeed estimate based on groundspeed-windspeed
 		const float TAS_north = _vehicle_local_position.vx - _wind_estimate_sideslip.windspeed_north;
 		const float TAS_east = _vehicle_local_position.vy - _wind_estimate_sideslip.windspeed_east;
@@ -570,118 +765,160 @@ void AirspeedModule::update_ground_minus_wind_airspeed()
 
 void AirspeedModule::select_airspeed_and_publish()
 {
-
 	// we need to re-evaluate the sensors if we're currently not on a phyisical sensor or the current sensor got invalid
 	bool airspeed_sensor_switching_necessary = false;
+	const int prev_airspeed_index = static_cast<int>(_prev_airspeed_src);
 
-	if (_prev_airspeed_index < airspeed_index::FIRST_SENSOR_INDEX) {
+	if (_prev_airspeed_src < AirspeedSource::SENSOR_1 || _prev_airspeed_src > AirspeedSource::SENSOR_3) {
 		airspeed_sensor_switching_necessary = true;
 
 	} else {
-		airspeed_sensor_switching_necessary = !_airspeed_validator[_prev_airspeed_index - 1].get_airspeed_valid();
+		airspeed_sensor_switching_necessary = !_airspeed_validator[prev_airspeed_index - 1].get_airspeed_valid();
 	}
 
 	const bool airspeed_sensor_switching_allowed = _number_of_airspeed_sensors > 0 &&
-			_param_airspeed_primary_index.get() > airspeed_index::GROUND_MINUS_WIND_INDEX && _param_airspeed_checks_on.get();
+			_param_aspd_primary.get() > static_cast<int>(AirspeedSource::GROUND_MINUS_WIND)
+			&& _param_aspd_do_checks.get();
 
 	const bool airspeed_sensor_added = _prev_number_of_airspeed_sensors < _number_of_airspeed_sensors;
 
 	if (airspeed_sensor_switching_necessary && (airspeed_sensor_switching_allowed || airspeed_sensor_added)) {
 
-		_valid_airspeed_index = airspeed_index::DISABLED_INDEX;
+		_valid_airspeed_src = AirspeedSource::DISABLED;
 
-		// loop through all sensors and take the first valid one
-		for (int i = 0; i < _number_of_airspeed_sensors; i++) {
-			if (_airspeed_validator[i].get_airspeed_valid()) {
-				_valid_airspeed_index = i + 1;
-				break;
+		// prefer the sensor the user configured as primary.
+		const int primary = primary_validator_index();
+
+		if ((primary >= 0) && _airspeed_validator[primary].get_airspeed_valid()) {
+			_valid_airspeed_src = static_cast<AirspeedSource>(primary + 1);
+
+		} else {
+			// otherwise take the first valid one
+			for (int i = 0; i < _number_of_airspeed_sensors; i++) {
+				if (_airspeed_validator[i].get_airspeed_valid()) {
+					_valid_airspeed_src = static_cast<AirspeedSource>(i + 1);
+					break;
+				}
 			}
 		}
 	}
 
 	// check if airspeed based on ground-wind speed is valid and can be published
-	if (_param_airspeed_primary_index.get() > airspeed_index::DISABLED_INDEX &&
-	    (_valid_airspeed_index < airspeed_index::FIRST_SENSOR_INDEX
-	     || _param_airspeed_primary_index.get() == airspeed_index::GROUND_MINUS_WIND_INDEX)) {
+	if (_valid_airspeed_src < AirspeedSource::SENSOR_1) {
 
-		// _vehicle_local_position_valid determines if ground-wind estimate is valid
-		if (_vehicle_local_position_valid &&
-		    (_param_airspeed_fallback_gw.get() || _param_airspeed_primary_index.get() == airspeed_index::GROUND_MINUS_WIND_INDEX)) {
-			_valid_airspeed_index = airspeed_index::GROUND_MINUS_WIND_INDEX;
+		// _gnss_lpos_valid determines if ground-wind estimate is valid
+		if (_gnss_lpos_valid &&
+		    (_param_aspd_fallback.get() == 1
+		     || _param_aspd_primary.get() == static_cast<int>(AirspeedSource::GROUND_MINUS_WIND))) {
+			_valid_airspeed_src = AirspeedSource::GROUND_MINUS_WIND;
+
+		} else if ((_param_aspd_fallback.get() == 2
+			    || _param_aspd_primary.get() == static_cast<int>(AirspeedSource::SYNTHETIC))
+			   && _vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING) {
+			_valid_airspeed_src = AirspeedSource::SYNTHETIC;
 
 		} else {
-			_valid_airspeed_index = airspeed_index::DISABLED_INDEX;
+
+			_valid_airspeed_src = AirspeedSource::DISABLED;
 		}
 	}
 
+	const int valid_airspeed_index = static_cast<int>(_valid_airspeed_src);
+
 	// print warning or info, depending of whether airspeed got declared invalid or healthy
-	if (_valid_airspeed_index != _prev_airspeed_index &&
+	if (_valid_airspeed_src != _prev_airspeed_src &&
 	    _number_of_airspeed_sensors > 0) {
-		if (_vehicle_status.arming_state != vehicle_status_s::ARMING_STATE_ARMED && _prev_airspeed_index > 0) {
+		if (_vehicle_status.arming_state != vehicle_status_s::ARMING_STATE_ARMED
+		    && _prev_airspeed_src > AirspeedSource::GROUND_MINUS_WIND
+		    && prev_airspeed_index <= MAX_NUM_AIRSPEED_SENSORS) {
 			mavlink_log_critical(&_mavlink_log_pub, "Airspeed sensor failure detected. Check connection and reboot.\t");
 			events::send(events::ID("airspeed_selector_sensor_failure_disarmed"), events::Log::Critical,
 				     "Airspeed sensor failure detected. Check connection and reboot");
 
-		} else if (_prev_airspeed_index > 0) {
-			mavlink_log_critical(&_mavlink_log_pub, "Airspeed sensor failure detected. Return to launch (RTL) is advised.\t");
+		} else if (_prev_airspeed_src > AirspeedSource::GROUND_MINUS_WIND
+			   && prev_airspeed_index <= MAX_NUM_AIRSPEED_SENSORS) {
+			mavlink_log_critical(&_mavlink_log_pub,
+					     "Airspeed sensor failure detected\t");
 			events::send(events::ID("airspeed_selector_sensor_failure"), events::Log::Critical,
-				     "Airspeed sensor failure detected. Return to launch (RTL) is advised");
+				     "Airspeed sensor failure detected");
 
-		} else if (_prev_airspeed_index == 0 && _valid_airspeed_index == -1) {
+		} else if (_prev_airspeed_src == AirspeedSource::GROUND_MINUS_WIND
+			   && _valid_airspeed_src == AirspeedSource::DISABLED) {
 			mavlink_log_info(&_mavlink_log_pub, "Airspeed estimation invalid\t");
 			events::send(events::ID("airspeed_selector_estimation_invalid"), events::Log::Error,
 				     "Airspeed estimation invalid");
 
-		} else if (_prev_airspeed_index == -1 && _valid_airspeed_index == 0) {
+		} else if (_prev_airspeed_src == AirspeedSource::DISABLED
+			   && _valid_airspeed_src == AirspeedSource::GROUND_MINUS_WIND) {
 			mavlink_log_info(&_mavlink_log_pub, "Airspeed estimation valid\t");
 			events::send(events::ID("airspeed_selector_estimation_valid"), events::Log::Info,
 				     "Airspeed estimation valid");
 
+		} else if (_prev_airspeed_src == AirspeedSource::DISABLED && airspeed_sensor_added) {
+			// sensor detected after boot, nothing to report
+
 		} else {
-			mavlink_log_info(&_mavlink_log_pub, "Airspeed sensor healthy, start using again (%i, %i)\t", _prev_airspeed_index,
-					 _valid_airspeed_index);
+			mavlink_log_critical(&_mavlink_log_pub, "Airspeed sensor healthy, start using again (%i, %i)\t", prev_airspeed_index,
+					     valid_airspeed_index);
 			/* EVENT
 			 * @description Previously selected sensor index: {1}, current sensor index: {2}.
 			 */
-			events::send<uint8_t, uint8_t>(events::ID("airspeed_selector_estimation_regain"), events::Log::Info,
-						       "Airspeed sensor healthy, start using again", _prev_airspeed_index,
-						       _valid_airspeed_index);
+			events::send<uint8_t, uint8_t>(events::ID("airspeed_selector_estimation_regain"), events::Log::Critical,
+						       "Airspeed sensor healthy, start using again", prev_airspeed_index,
+						       valid_airspeed_index);
 		}
 	}
 
-	_prev_airspeed_index = _valid_airspeed_index;
 	_prev_number_of_airspeed_sensors = _number_of_airspeed_sensors;
 
 	airspeed_validated_s airspeed_validated = {};
 	airspeed_validated.timestamp = _time_now_usec;
-	airspeed_validated.true_ground_minus_wind_m_s = NAN;
 	airspeed_validated.calibrated_ground_minus_wind_m_s = NAN;
+	airspeed_validated.calibraded_airspeed_synth_m_s = NAN;
 	airspeed_validated.indicated_airspeed_m_s = NAN;
 	airspeed_validated.calibrated_airspeed_m_s = NAN;
 	airspeed_validated.true_airspeed_m_s = NAN;
-	airspeed_validated.airspeed_sensor_measurement_valid = false;
-	airspeed_validated.selected_airspeed_index = _valid_airspeed_index;
+	airspeed_validated.airspeed_derivative_filtered = NAN;
+	airspeed_validated.pitch_filtered = NAN;
 
-	switch (_valid_airspeed_index) {
-	case airspeed_index::DISABLED_INDEX:
+	airspeed_validated.throttle_filtered = _throttle_filtered.getState();
+
+	airspeed_validated.airspeed_source = valid_airspeed_index;
+	_prev_airspeed_src = _valid_airspeed_src;
+
+	switch (_valid_airspeed_src) {
+	case AirspeedSource::DISABLED:
 		break;
 
-	case airspeed_index::GROUND_MINUS_WIND_INDEX:
+	case AirspeedSource::GROUND_MINUS_WIND:
 		airspeed_validated.indicated_airspeed_m_s = _ground_minus_wind_CAS;
 		airspeed_validated.calibrated_airspeed_m_s = _ground_minus_wind_CAS;
 		airspeed_validated.true_airspeed_m_s = _ground_minus_wind_TAS;
 		airspeed_validated.calibrated_ground_minus_wind_m_s = _ground_minus_wind_CAS;
-		airspeed_validated.true_ground_minus_wind_m_s = _ground_minus_wind_TAS;
+		airspeed_validated.calibraded_airspeed_synth_m_s = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
 
 		break;
 
+	case AirspeedSource::SYNTHETIC: {
+			airspeed_validated.throttle_filtered = _throttle_filtered.getState();
+			airspeed_validated.pitch_filtered = _airspeed_validator[0].get_pitch_filtered();
+			float synthetic_airspeed = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
+			airspeed_validated.calibrated_airspeed_m_s = synthetic_airspeed;
+			airspeed_validated.indicated_airspeed_m_s = synthetic_airspeed;
+			airspeed_validated.calibraded_airspeed_synth_m_s = synthetic_airspeed;
+			airspeed_validated.true_airspeed_m_s =
+				calc_true_from_calibrated_airspeed(synthetic_airspeed, _vehicle_air_data.rho);
+			break;
+		}
+
 	default:
-		airspeed_validated.indicated_airspeed_m_s = _airspeed_validator[_valid_airspeed_index - 1].get_IAS();
-		airspeed_validated.calibrated_airspeed_m_s = _airspeed_validator[_valid_airspeed_index - 1].get_CAS();
-		airspeed_validated.true_airspeed_m_s = _airspeed_validator[_valid_airspeed_index - 1].get_TAS();
+		airspeed_validated.indicated_airspeed_m_s = _airspeed_validator[valid_airspeed_index - 1].get_IAS();
+		airspeed_validated.calibrated_airspeed_m_s = _airspeed_validator[valid_airspeed_index - 1].get_CAS();
+		airspeed_validated.true_airspeed_m_s = _airspeed_validator[valid_airspeed_index - 1].get_TAS();
 		airspeed_validated.calibrated_ground_minus_wind_m_s = _ground_minus_wind_CAS;
-		airspeed_validated.true_ground_minus_wind_m_s = _ground_minus_wind_TAS;
-		airspeed_validated.airspeed_sensor_measurement_valid = true;
+		airspeed_validated.calibraded_airspeed_synth_m_s = get_synthetic_airspeed(airspeed_validated.throttle_filtered);
+		airspeed_validated.airspeed_derivative_filtered = _airspeed_validator[valid_airspeed_index - 1].get_airspeed_derivative();
+		airspeed_validated.pitch_filtered = _airspeed_validator[valid_airspeed_index - 1].get_pitch_filtered();
 		break;
 	}
 
@@ -708,9 +945,63 @@ void AirspeedModule::select_airspeed_and_publish()
 
 }
 
+float AirspeedModule::get_synthetic_airspeed(float throttle)
+{
+	float synthetic_airspeed;
+	_flight_phase_estimation_sub.update();
+	flight_phase_estimation_s flight_phase_estimation = _flight_phase_estimation_sub.get();
+
+	if (flight_phase_estimation.flight_phase != flight_phase_estimation_s::FLIGHT_PHASE_LEVEL
+	    || _time_now_usec - flight_phase_estimation.timestamp > 1_s) {
+		synthetic_airspeed = _param_fw_airspd_trim.get();
+
+	} else if (throttle < _param_fw_thr_trim.get() && _param_fw_thr_aspd_min.get() > 0.f) {
+		synthetic_airspeed = interpolate(throttle, _param_fw_thr_aspd_min.get(),
+						 _param_fw_thr_trim.get(),
+						 _param_fw_airspd_min.get(), _param_fw_airspd_trim.get());
+
+	} else if (throttle > _param_fw_thr_trim.get() && _param_fw_thr_aspd_max.get() > 0.f) {
+		synthetic_airspeed = interpolate(throttle, _param_fw_thr_trim.get(),
+						 _param_fw_thr_aspd_max.get(),
+						 _param_fw_airspd_trim.get(), _param_fw_airspd_max.get());
+
+	} else {
+		synthetic_airspeed = _param_fw_airspd_trim.get();
+	}
+
+	return synthetic_airspeed;
+}
+
+void AirspeedModule::update_throttle_filter(hrt_abstime now)
+{
+	if (_vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING) {
+		vehicle_rates_setpoint_s vehicle_rates_setpoint{};
+		_vehicle_rates_setpoint_sub.copy(&vehicle_rates_setpoint);
+
+		float forward_thrust = vehicle_rates_setpoint.thrust_body[0];
+
+		// if VTOL, use the total thrust vector length (otherwise needs special handling for tailsitters and tiltrotors)
+		if (_vehicle_status.is_vtol) {
+			forward_thrust = sqrtf(vehicle_rates_setpoint.thrust_body[0] * vehicle_rates_setpoint.thrust_body[0] +
+					       vehicle_rates_setpoint.thrust_body[1] * vehicle_rates_setpoint.thrust_body[1] +
+					       vehicle_rates_setpoint.thrust_body[2] * vehicle_rates_setpoint.thrust_body[2]);
+		}
+
+		const hrt_abstime dt_us = now - _t_last_throttle_fw;
+		_t_last_throttle_fw = now;
+
+		if (dt_us == 0 || dt_us > 1_s) {
+			_throttle_filtered.reset(forward_thrust);
+
+		} else {
+			_throttle_filtered.update(forward_thrust, dt_us);
+		}
+	}
+}
+
 int AirspeedModule::custom_command(int argc, char *argv[])
 {
-	if (!is_running()) {
+	if (!is_running(desc)) {
 		int ret = AirspeedModule::task_spawn(argc, argv);
 
 		if (ret) {
@@ -749,5 +1040,5 @@ and also publishes those.
 
 extern "C" __EXPORT int airspeed_selector_main(int argc, char *argv[])
 {
-	return AirspeedModule::main(argc, argv);
+	return ModuleBase::main(AirspeedModule::desc, argc, argv);
 }

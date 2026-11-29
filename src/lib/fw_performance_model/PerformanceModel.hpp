@@ -37,7 +37,10 @@
  * Performance model.
  */
 
+#include <float.h>
+#include <math.h>
 #include <px4_platform_common/module_params.h>
+#include <uORB/topics/fuel_tank_status.h>
 
 #ifndef PX4_SRC_MODULES_FW_POS_CONTROL_PERFORMANCEMODEL_H_
 #define PX4_SRC_MODULES_FW_POS_CONTROL_PERFORMANCEMODEL_H_
@@ -71,6 +74,29 @@ public:
 	float getWeightRatio() const;
 
 	/**
+	 * Set the fraction of fuel remaining, used to reduce the vehicle weight by the burned fuel mass
+	 * if fuel-based weight compensation is enabled (WEIGHT_FUEL > 0).
+	 * Non-finite input is ignored and the last known fuel fraction is kept.
+	 * @param fuel_fraction_remaining fraction of fuel remaining in range [0,1]
+	 */
+	void setFuelFractionRemaining(float fuel_fraction_remaining);
+
+	/**
+	 * Check if fuel-based weight compensation is enabled.
+	 * @return true if WEIGHT_FUEL is set to a valid fuel weight
+	 */
+	bool isFuelCompensationEnabled() const { return _param_weight_fuel.get() > FLT_EPSILON; }
+
+	/**
+	 * Extract the fraction of fuel remaining from a fuel tank status message, preferring the
+	 * remaining percentage over the measured remaining fuel over the consumed fuel.
+	 * The consumed fuel fallback assumes the tank was full at boot.
+	 * @param fuel_tank_status fuel tank status message
+	 * @return fraction of fuel remaining in range [0,1], NAN if not available
+	 */
+	static float getFuelFractionRemaining(const fuel_tank_status_s &fuel_tank_status);
+
+	/**
 	 * Get the trim throttle for the current airspeed setpoint as well as air density and weight.
 	 * @param throttle_min minimum throttle in range [0,1]
 	 * @param throttle_max maximum throttle in range [0,1]
@@ -94,11 +120,12 @@ public:
 	float getCalibratedTrimAirspeed() const;
 
 	/**
-	 * Get the minimum airspeed compensated for weight and load factor due to bank angle.
+	 * Get the minimum airspeed compensated for weight, load factor due to bank angle and flaps.
 	 * @param load_factor due to banking
+	 * @param flaps_setpoint Flaps setpoint, normalized in range [0,1]
 	 * @return calibrated minimum airspeed in m/s
 	 */
-	float getMinimumCalibratedAirspeed(float load_factor = 1.0f) const;
+	float getMinimumCalibratedAirspeed(float load_factor, float flaps_setpoint) const;
 
 	/**
 	 * Get the maximum airspeed.
@@ -109,9 +136,10 @@ public:
 	/**
 	 * get the stall airspeed compensated for load factor due to bank angle.
 	 * @param load_factor load factor due to banking
+	 * @param flaps_setpoint Flaps setpoint, normalized in range [0,1]
 	 * @return calibrated stall airspeed in m/s
 	 */
-	float getCalibratedStallAirspeed(float load_factor) const;
+	float getCalibratedStallAirspeed(float load_factor, float flaps_setpoint) const;
 
 	/**
 	 * Run some checks on parameters and detect unfeasible combinations.
@@ -129,13 +157,16 @@ private:
 		(ParamFloat<px4::params::FW_T_SINK_MIN>) _param_fw_t_sink_min,
 		(ParamFloat<px4::params::WEIGHT_BASE>) _param_weight_base,
 		(ParamFloat<px4::params::WEIGHT_GROSS>) _param_weight_gross,
-		(ParamFloat<px4::params::FW_SERVICE_CEIL>) _param_service_ceiling,
+		(ParamFloat<px4::params::WEIGHT_FUEL>) _param_weight_fuel,
+		(ParamFloat<px4::params::FW_SERVICE_CEIL>) _param_fw_service_ceil,
 		(ParamFloat<px4::params::FW_THR_TRIM>) _param_fw_thr_trim,
-		(ParamFloat<px4::params::FW_THR_IDLE>) _param_fw_thr_idle,
 		(ParamFloat<px4::params::FW_THR_MAX>) _param_fw_thr_max,
 		(ParamFloat<px4::params::FW_THR_MIN>) _param_fw_thr_min,
 		(ParamFloat<px4::params::FW_THR_ASPD_MIN>) _param_fw_thr_aspd_min,
-		(ParamFloat<px4::params::FW_THR_ASPD_MAX>) _param_fw_thr_aspd_max)
+		(ParamFloat<px4::params::FW_THR_ASPD_MAX>) _param_fw_thr_aspd_max,
+		(ParamFloat<px4::params::FW_AIRSPD_FLP_SC>) _param_fw_airspd_flp_sc,
+		(ParamFloat<px4::params::FW_R_LIM>) _param_fw_r_lim
+	)
 
 	/**
 	 * Get the sea level trim throttle for a given calibrated airspeed setpoint.
@@ -146,6 +177,8 @@ private:
 
 
 	static float sanitiseAirDensity(float air_density);
+
+	float _fuel_fraction_remaining{NAN}; ///< fraction of fuel remaining in range [0,1], NAN if unknown
 };
 
 #endif //PX4_SRC_MODULES_FW_POS_CONTROL_PERFORMANCEMODEL_H_

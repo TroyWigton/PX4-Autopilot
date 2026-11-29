@@ -84,9 +84,11 @@ typedef struct {
 	uint8_t stop; 					// Should be 0x1B
 } __attribute__((packed)) distance_msg_t;
 
-class UWB_SR150 : public ModuleBase<UWB_SR150>, public ModuleParams, public px4::ScheduledWorkItem
+class UWB_SR150 : public ModuleBase, public ModuleParams, public px4::ScheduledWorkItem
 {
 public:
+	static Descriptor desc;
+
 	UWB_SR150(const char *port);
 	~UWB_SR150();
 
@@ -128,11 +130,11 @@ private:
 
 	// Parameters
 	DEFINE_PARAMETERS(
-		(ParamInt<px4::params::UWB_PORT_CFG>) 			_uwb_port_cfg,
-		(ParamFloat<px4::params::UWB_INIT_OFF_X>) 		_offset_x,
-		(ParamFloat<px4::params::UWB_INIT_OFF_Y>) 		_offset_y,
-		(ParamFloat<px4::params::UWB_INIT_OFF_Z>) 		_offset_z,
-		(ParamInt<px4::params::UWB_SENS_ROT>) 			_sensor_rot
+		(ParamInt<px4::params::UWB_PORT_CFG>) 			_param_uwb_port_cfg,
+		(ParamFloat<px4::params::UWB_INIT_OFF_X>) 		_param_uwb_init_off_x,
+		(ParamFloat<px4::params::UWB_INIT_OFF_Y>) 		_param_uwb_init_off_y,
+		(ParamFloat<px4::params::UWB_INIT_OFF_Z>) 		_param_uwb_init_off_z,
+		(ParamInt<px4::params::UWB_SENS_ROT>) 			_param_uwb_sens_rot
 	)
 	// Performance (perf) counters
 	perf_counter_t _read_count_perf;

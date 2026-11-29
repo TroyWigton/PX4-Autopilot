@@ -1,6 +1,7 @@
 menuconfig DRIVERS_UAVCANNODE
 	bool "uavcannode"
 	default n
+    depends on BOARD_ROMFSROOT != "px4fmu_common"
 	---help---
 		Enable support for uavcannode
 
@@ -15,6 +16,10 @@ if DRIVERS_UAVCANNODE
 
     config UAVCANNODE_BEEP_COMMAND
         bool "Include beep command"
+        default n
+
+    config UAVCANNODE_COMMAND_SHELL
+        bool "Include NSH shell access over DroneCAN"
         default n
 
     config UAVCANNODE_ESC_RAW_COMMAND
@@ -33,8 +38,20 @@ if DRIVERS_UAVCANNODE
         bool "Include GNSS fix"
         default n
 
+    config UAVCANNODE_HARDPOINT_COMMAND
+        bool "Include hardpoint commands"
+        default n
+
+    config UAVCANNODE_GNSS_FIX2
+        bool "Include GNSS Fix2 publisher"
+        default y
+
     config UAVCANNODE_HYGROMETER_MEASUREMENT
         bool "Include hygrometer measurement"
+        default n
+
+    config UAVCANNODE_INDICATED_AIR_SPEED
+        bool "Include Indicated Airspeed"
         default n
 
     config UAVCANNODE_LIGHTS_COMMAND
@@ -52,6 +69,10 @@ if DRIVERS_UAVCANNODE
     config UAVCANNODE_RAW_AIR_DATA
         bool "Include raw air data"
         default n
+
+    config UAVCANNODE_RAW_IMU
+        bool "Include raw IMU"
+	default n
 
     config UAVCANNODE_RTK_DATA
         bool "Include RTK data"

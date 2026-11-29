@@ -33,6 +33,76 @@
 
 #include "GZMixingInterfaceServo.hpp"
 
+#include <gz/msgs/double.pb.h>
+
+
+float
+GZMixingInterfaceServo::get_servo_angle_max(const size_t index)
+{
+	float angle;
+
+	switch (index) {
+	case 0: {angle = _param_sim_gz_sv_maxa1.get(); break;}
+
+	case 1: {angle = _param_sim_gz_sv_maxa2.get(); break;}
+
+	case 2: {angle = _param_sim_gz_sv_maxa3.get(); break;}
+
+	case 3: {angle = _param_sim_gz_sv_maxa4.get(); break;}
+
+	case 4: {angle = _param_sim_gz_sv_maxa5.get(); break;}
+
+	case 5: {angle = _param_sim_gz_sv_maxa6.get(); break;}
+
+	case 6: {angle = _param_sim_gz_sv_maxa7.get(); break;}
+
+	case 7: {angle = _param_sim_gz_sv_maxa8.get(); break;}
+
+	default: {angle = NAN; break;}
+	}
+
+	if (!PX4_ISFINITE(angle)) {
+		PX4_ERR("max_angle: index out of range, i= %ld, expected i < 8", index);
+		return NAN;
+	}
+
+	return math::radians(angle);
+}
+
+float
+GZMixingInterfaceServo::get_servo_angle_min(const size_t index)
+{
+	float angle;
+
+	switch (index) {
+	case 0: {angle = _param_sim_gz_sv_mina1.get(); break;}
+
+	case 1: {angle = _param_sim_gz_sv_mina2.get(); break;}
+
+	case 2: {angle = _param_sim_gz_sv_mina3.get(); break;}
+
+	case 3: {angle = _param_sim_gz_sv_mina4.get(); break;}
+
+	case 4: {angle = _param_sim_gz_sv_mina5.get(); break;}
+
+	case 5: {angle = _param_sim_gz_sv_mina6.get(); break;}
+
+	case 6: {angle = _param_sim_gz_sv_mina7.get(); break;}
+
+	case 7: {angle = _param_sim_gz_sv_mina8.get(); break;}
+
+	default: {angle = NAN; break;}
+
+	}
+
+	if (!PX4_ISFINITE(angle)) {
+		PX4_ERR("min_angle: index out of range, i= %ld, expected i < 8", index);
+		return NAN;
+	}
+
+	return math::radians(angle);
+}
+
 bool GZMixingInterfaceServo::init(const std::string &model_name)
 {
 	// /model/rascal_110_0/servo_2
@@ -46,15 +116,21 @@ bool GZMixingInterfaceServo::init(const std::string &model_name)
 			PX4_ERR("failed to advertise %s", servo_topic.c_str());
 			return false;
 		}
+
+		double min_val = (double)get_servo_angle_min(i);
+		double max_val = (double)get_servo_angle_max(i);
+		_angle_min_rad.push_back(min_val);
+		_angular_range_rad.push_back(max_val - min_val);
 	}
+
+	pthread_mutex_init(&_node_mutex, nullptr);
 
 	ScheduleNow();
 
 	return true;
 }
 
-bool GZMixingInterfaceServo::updateOutputs(bool stop_motors, uint16_t outputs[MAX_ACTUATORS], unsigned num_outputs,
-		unsigned num_control_groups_updated)
+bool GZMixingInterfaceServo::updateOutputs(float outputs[MAX_ACTUATORS], unsigned num_outputs, unsigned num_control_groups_updated)
 {
 	bool updated = false;
 	// cmd.command_value = (float)outputs[i] / 500.f - 1.f; // [-1, 1]
@@ -64,8 +140,9 @@ bool GZMixingInterfaceServo::updateOutputs(bool stop_motors, uint16_t outputs[MA
 	for (auto &servo_pub : _servos_pub) {
 		if (_mixing_output.isFunctionSet(i)) {
 			gz::msgs::Double servo_output;
-			///TODO: Normalize output data
-			double output = (outputs[i] - 500) / 500.0;
+
+			double output_range = (double)_mixing_output.maxValue(i) - (double)_mixing_output.minValue(i);
+			double output = _angle_min_rad[i] + _angular_range_rad[i] * ((double)outputs[i] - (double)_mixing_output.minValue(i)) / output_range;
 			// std::cout << "outputs[" << i << "]: " << outputs[i] << std::endl;
 			// std::cout << "  output: " << output << std::endl;
 			servo_output.set_data(output);

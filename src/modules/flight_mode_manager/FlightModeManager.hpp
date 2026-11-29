@@ -50,6 +50,7 @@
 #include <uORB/topics/trajectory_setpoint.h>
 #include <uORB/topics/vehicle_attitude_setpoint.h>
 #include <uORB/topics/vehicle_command.h>
+#include <uORB/topics/vehicle_constraints.h>
 #include <uORB/topics/vehicle_control_mode.h>
 #include <uORB/topics/vehicle_land_detected.h>
 #include <uORB/topics/vehicle_local_position.h>
@@ -64,9 +65,11 @@ enum class FlightTaskError : int {
 	ActivationFailed = -2
 };
 
-class FlightModeManager : public ModuleBase<FlightModeManager>, public ModuleParams, public px4::WorkItem
+class FlightModeManager : public ModuleBase, public ModuleParams, public px4::WorkItem
 {
 public:
+	static Descriptor desc;
+
 	FlightModeManager();
 	~FlightModeManager() override;
 
@@ -93,16 +96,11 @@ private:
 
 	/**
 	 * Switch to a specific task (for normal usage)
-	 * @param task index to switch to
+	 * @param new_task_index index to switch to
 	 * @return 0 on success, <0 on error
 	 */
 	FlightTaskError switchTask(FlightTaskIndex new_task_index);
 	FlightTaskError switchTask(int new_task_index);
-
-	/**
-	 * Call this method to get the description of a task error.
-	 */
-	const char *errorToString(const FlightTaskError error);
 
 	/**
 	 * Check if any task is active

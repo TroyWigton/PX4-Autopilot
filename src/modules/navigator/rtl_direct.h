@@ -33,7 +33,7 @@
 /**
  * @file rtl_direct.h
  *
- * Helper class for RTL
+ * Helper class for Return
  *
  * @author Julian Oes <julian@oes.ch>
  * @author Anton Babushkin <anton.babushkin@me.com>
@@ -46,7 +46,7 @@
 #include <px4_platform_common/module_params.h>
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
-#include <uORB/topics/home_position.h>
+#include <uORB/topics/navigator_mission_item.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/rtl_time_estimate.h>
 #include <uORB/topics/vehicle_global_position.h>
@@ -54,6 +54,10 @@
 #include <uORB/topics/vehicle_status.h>
 #include <uORB/topics/wind.h>
 
+#include <lib/rtl/rtl_time_estimator.h>
+#if CONFIG_NAVIGATOR_GEOFENCE_AVOIDANCE
+#include "RTLPlanner/geofence_avoidance_planner.h"
+#endif // CONFIG_NAVIGATOR_GEOFENCE_AVOIDANCE
 #include "mission_block.h"
 #include "navigation.h"
 #include "safe_point_land.hpp"
@@ -77,37 +81,62 @@ public:
 
 	/**
 	 * @brief on activation.
-	 * Initialize the return to launch calculations.
+	 * Initialize the return calculations.
 	 *
 	 */
 	void on_activation() override;
 
 	/**
 	 * @brief on active
-	 * Update the return to launch calculation and set new setpoints for controller if necessary.
+	 * Update the return calculation and set new setpoints for controller if necessary.
 	 *
 	 */
 	void on_active() override;
 
 	/**
-	 * @brief Calculate the estimated time needed to return to launch.
+	 * @brief on inactive
+	 * Poll required topics also when incative for rtl time estimate.
 	 *
-	 * @return estimated time to return to launch.
+	 */
+	void on_inactive() override;
+
+	/**
+	 * @brief Calculate the estimated time needed to return.
+	 *
+	 * @return estimated return time.
 	 */
 	rtl_time_estimate_s calc_rtl_time_estimate();
+
+	/** Where a direct Return lands, the loiter before landing and the transit altitude. */
+	struct Target {
+		PositionYawSetpoint destination;
+		loiter_point_s approach; ///< NaN fields default to the destination, RTL_DESCEND_ALT and RTL_LOITER_RAD
+		float return_alt; ///< [m] AMSL
+		bool destination_is_current_position{false};
+		bool follow_avoidance_path{true}; ///< Use the planner's waypoints on the leg to the landing approach.
+	};
+
+	/**
+	 * Time a direct Return to target would take if it started now, without configuring RtlDirect.
+		 */
+	rtl_time_estimate_s estimateReturnTo(const Target &target);
 
 	void setReturnAltMin(bool min) { _enforce_rtl_alt = min; }
 	void setRtlAlt(float alt) {_rtl_alt = alt;};
 
-	void setRtlPosition(DestinationPosition position, loiter_point_s loiter_pos);
+	void setRtlPosition(const PositionYawSetpoint &position, const loiter_point_s &loiter_pos,
+			    bool destination_is_current_position = false);
+
+	bool isLanding() { return (_rtl_state != RTLState::IDLE) && (_rtl_state >= RTLState::LOITER_DOWN);};
 
 private:
 	/**
-	 * @brief Return to launch state machine.
+	 * @brief Return state machine.
 	 *
 	 */
 	enum class RTLState {
 		CLIMBING,
+		AVOID_GEOFENCE,
 		MOVE_TO_LOITER,
 		LOITER_DOWN,
 		LOITER_HOLD,
@@ -120,69 +149,59 @@ private:
 
 private:
 	/**
-	 * @brief Get the horizontal wind velocity
+	 * @brief Update the Return state machine.
 	 *
-	 * @return horizontal wind velocity.
 	 */
-	matrix::Vector2f get_wind();
+	void _updateRtlState();
 
 	/**
-	 * @brief Set the return to launch control setpoint.
+	 * @brief Set the return control setpoint.
 	 *
 	 */
 	void set_rtl_item();
 
 	/**
-	 * @brief Get the Cruise Ground Speed
+	 * @brief sanitize land_approach
 	 *
-	 * @return Ground speed in cruise mode [m/s].
 	 */
-	float getCruiseGroundSpeed();
-
-	/**
-	 * @brief Get the climb rate
-	 *
-	 * @return Climb rate [m/s]
-	 */
-	float getClimbRate();
-
-	/**
-	 * @brief Get the descend rate
-	 *
-	 * @return descend rate [m/s]
-	 */
-	float getDescendRate();
-
-	/**
-	 * @brief Get the cruise speed
-	 *
-	 * @return cruise speed [m/s]
-	 */
-	float getCruiseSpeed();
-
-	/**
-	 * @brief Get the Hover Land Speed
-	 *
-	 * @return Hover land speed [m/s]
-	 */
-	float getHoverLandSpeed();
+	loiter_point_s sanitizeLandApproach(const loiter_point_s &land_approach, const PositionYawSetpoint &destination) const;
 
 	/**
 	 * Check for parameter changes and update them if needed.
 	 */
 	void parameters_update();
 
-	RTLState getActivationLandState();
+	/**
+	 * @brief Publish navigator mission item
+	 *
+	 */
+	void publish_rtl_direct_navigator_mission_item();
+
+	RTLState getActivationState(const float return_alt);
+
+	/** Time of a direct Return to target that starts in start_state_for_estimate. */
+	rtl_time_estimate_s estimateReturnFromState(const Target &target, const RTLState start_state_for_estimate);
+
+	/**
+	 * @brief Whether the geofence-avoidance planner currently has a path to fly.
+	 * Always false for build without geofence avoidance (CONFIG_NAVIGATOR_GEOFENCE_AVOIDANCE).
+	 */
+	bool geofenceAvoidanceActive() const;
+
+	/** RTL_LAND_DELAY, or indefinite where a pure fixed-wing cannot land. */
+	float landDelay(const bool destination_is_current_position) const;
 
 	void setLoiterPosition();
 
 	bool _enforce_rtl_alt{false};
 	bool _force_heading{false};
+	bool _destination_is_current_position{false}; ///< No landing altitude is known for a stop at the current position.
+	position_setpoint_s _setpoint_on_activation{}; ///< snapshot of the current setpoint taken before reset on activation, used to continue an established loiter through the climb
+	RtlTimeEstimator _rtl_time_estimator;
 
-	DestinationPosition _destination; ///< the RTL position to fly to
+	PositionYawSetpoint _destination{(double)NAN, (double)NAN, NAN, NAN}; ///< the return position to fly to
 	loiter_point_s _land_approach;
-
-	float _rtl_alt{0.0f};	///< AMSL altitude at which the vehicle should return to the home position
+	float _rtl_alt{0.0f}; ///< AMSL altitude at which the vehicle should transit to the destination
 
 	DEFINE_PARAMETERS(
 		(ParamFloat<px4::params::RTL_DESCEND_ALT>) _param_rtl_descend_alt,
@@ -190,25 +209,15 @@ private:
 		(ParamFloat<px4::params::RTL_MIN_DIST>)    _param_rtl_min_dist,
 		(ParamInt<px4::params::RTL_PLD_MD>)        _param_rtl_pld_md,
 		(ParamFloat<px4::params::RTL_LOITER_RAD>)  _param_rtl_loiter_rad,
-		(ParamInt<px4::params::RTL_HDG_MD>)        _param_rtl_hdg_md,
-		(ParamFloat<px4::params::RTL_TIME_FACTOR>) _param_rtl_time_factor,
-		(ParamInt<px4::params::RTL_TIME_MARGIN>)   _param_rtl_time_margin
+
+		// external params
+		(ParamBool<px4::params::WV_EN>) _param_wv_en
 	)
-
-	param_t		_param_mpc_z_v_auto_up{PARAM_INVALID};
-	param_t		_param_mpc_z_v_auto_dn{PARAM_INVALID};
-	param_t		_param_mpc_land_speed{PARAM_INVALID};
-	param_t		_param_fw_climb_rate{PARAM_INVALID};
-	param_t		_param_fw_sink_rate{PARAM_INVALID};
-
-	param_t 	_param_fw_airspeed_trim{PARAM_INVALID};
-	param_t 	_param_mpc_xy_cruise{PARAM_INVALID};
-	param_t 	_param_rover_cruise_speed{PARAM_INVALID};
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 	uORB::SubscriptionData<vehicle_global_position_s> _global_pos_sub{ORB_ID(vehicle_global_position)};	/**< global position subscription */
-	uORB::SubscriptionData<home_position_s> _home_pos_sub{ORB_ID(home_position)};		/**< home position subscription */
 	uORB::SubscriptionData<vehicle_land_detected_s> _land_detected_sub{ORB_ID(vehicle_land_detected)};	/**< vehicle land detected subscription */
 	uORB::SubscriptionData<vehicle_status_s> _vehicle_status_sub{ORB_ID(vehicle_status)};	/**< vehicle status subscription */
 	uORB::SubscriptionData<wind_s>		_wind_sub{ORB_ID(wind)};
+	uORB::Publication<navigator_mission_item_s> _navigator_mission_item_pub{ORB_ID::navigator_mission_item}; /**< Navigator mission item publication*/
 };

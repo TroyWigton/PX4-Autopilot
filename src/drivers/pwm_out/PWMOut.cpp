@@ -35,6 +35,8 @@
 
 #include <px4_platform_common/sem.hpp>
 
+ModuleBase::Descriptor PWMOut::desc{task_spawn, custom_command, print_usage};
+
 PWMOut::PWMOut() :
 	OutputModuleInterface(MODULE_NAME, px4::wq_configurations::hp_default)
 {
@@ -125,19 +127,18 @@ bool PWMOut::update_pwm_out_state(bool on)
 	return true;
 }
 
-bool PWMOut::updateOutputs(bool stop_motors, uint16_t outputs[MAX_ACTUATORS],
-			   unsigned num_outputs, unsigned num_control_groups_updated)
+bool PWMOut::updateOutputs(float outputs[MAX_ACTUATORS], unsigned num_outputs, unsigned num_control_groups_updated)
 {
 	/* output to the servos */
 	if (_pwm_initialized) {
 		for (size_t i = 0; i < num_outputs; i++) {
 			if (!_mixing_output.isFunctionSet(i)) {
 				// do not run any signal on disabled channels
-				outputs[i] = 0;
+				outputs[i] = 0.f;
 			}
 
 			if (_pwm_mask & (1 << i)) {
-				up_pwm_servo_set(i, outputs[i]);
+				up_pwm_servo_set(i, static_cast<uint16_t>(lroundf(outputs[i])));
 			}
 		}
 	}
@@ -158,7 +159,7 @@ void PWMOut::Run()
 		ScheduleClear();
 		_mixing_output.unregister();
 
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -202,8 +203,8 @@ int PWMOut::task_spawn(int argc, char *argv[])
 		return -1;
 	}
 
-	_object.store(instance);
-	_task_id = task_id_is_work_queue;
+	desc.object.store(instance);
+	desc.task_id = task_id_is_work_queue;
 	instance->ScheduleNow();
 	return 0;
 }
@@ -229,7 +230,7 @@ void PWMOut::update_params()
 					if (output_function >= (int)OutputFunction::Servo1
 					    && output_function <= (int)OutputFunction::ServoMax) { // Function got set to a servo
 						int32_t val = 1500;
-						PX4_INFO("Setting channel %i disarmed to %i", (int) val, i);
+						PX4_INFO("Setting channel %i disarmed to %i", i + 1, (int)val);
 						param_set(_mixing_output.disarmedParamHandle(i), &val);
 
 						// If the whole timer group was not set previously, then set the pwm rate to 50 Hz
@@ -250,7 +251,7 @@ void PWMOut::update_params()
 
 								if (param_get(handle, &tim_config) == 0 && tim_config == 400) {
 									tim_config = 50;
-									PX4_INFO("setting timer %i to %i Hz", timer, (int) tim_config);
+									PX4_INFO("Setting timer %i to %i Hz", timer, (int)tim_config);
 									param_set(handle, &tim_config);
 								}
 							}
@@ -261,10 +262,10 @@ void PWMOut::update_params()
 					if (output_function >= (int)OutputFunction::Motor1
 					    && output_function <= (int)OutputFunction::MotorMax) { // Function got set to a motor
 						int32_t val = 1100;
-						PX4_INFO("Setting channel %i minimum to %i", (int) val, i);
+						PX4_INFO("Setting channel %i minimum to %i", i + 1, (int)val);
 						param_set(_mixing_output.minParamHandle(i), &val);
 						val = 1900;
-						PX4_INFO("Setting channel %i maximum to %i", (int) val, i);
+						PX4_INFO("Setting channel %i maximum to %i", i + 1, (int)val);
 						param_set(_mixing_output.maxParamHandle(i), &val);
 					}
 				}
@@ -332,5 +333,5 @@ px4io driver is used for main ones.
 
 extern "C" __EXPORT int pwm_out_main(int argc, char *argv[])
 {
-	return PWMOut::main(argc, argv);
+	return ModuleBase::main(PWMOut::desc, argc, argv);
 }

@@ -141,6 +141,21 @@ static int genfault(int fault)
 		/* This is not going to happen */
 		break;
 
+	case 2:
+		asm("BX %0" : : "r"(0x0));
+		/* This is not going to happen */
+		break;
+
+	case 3: {
+			char buffer[128] = {0};
+			void *dest = (void *)0x0;
+
+			memcpy(dest, &buffer, 128);
+			/* This is not going to happen */
+		}
+		break;
+
+
 	default:
 		break;
 
@@ -325,7 +340,7 @@ static int write_stack_detail(bool inValid, _stack_s *si, char *sp_name,
 	tcb.adj_stack_size = si->size;
 
 	if (verify_ram_address(sbot, si->size)) {
-		n = snprintf(buffer, max,         "  used:   0x%08zx\n", up_check_tcbstack(&tcb));
+		n = snprintf(buffer, max,         "  used:   0x%08zx\n", up_check_tcbstack(&tcb, tcb.adj_stack_size));
 
 	} else {
 		n = snprintf(buffer, max,         "Invalid Stack! (Corrupted TCB)  Stack base:  0x%08" PRIx32 " Stack size:  0x%08"
@@ -444,7 +459,7 @@ static int write_registers(uint32_t regs[], char *buffer, int max, int fd)
 		return -EIO;
 	}
 
-#ifdef CONFIG_ARMV7M_USEBASEPRI
+#if defined(CONFIG_ARMV7M_USEBASEPRI) || defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__)
 	n = snprintf(buffer, max, " xpsr:0x%08" PRIx32 " basepri:0x%08" PRIx32 " control:0x%08" PRIx32 "\n",
 		     regs[REG_XPSR],  regs[REG_BASEPRI],
 		     getcontrol());
@@ -1270,7 +1285,8 @@ static void print_usage(void)
 	PRINT_MODULE_USAGE_COMMAND_DESCR("rearm", "Drop an uncommitted hardfault");
 
 	PRINT_MODULE_USAGE_COMMAND_DESCR("fault", "Generate a hardfault (this command crashes the system :)");
-	PRINT_MODULE_USAGE_ARG("0|1", "Hardfault type: 0=divide by 0, 1=Assertion (default=0)", true);
+	PRINT_MODULE_USAGE_ARG("0|1|2|3",
+			       "Hardfault type: 0=divide by 0, 1=Assertion, 2=jump to 0x0, 3=write to 0x0 (default=0)", true);
 
 	PRINT_MODULE_USAGE_COMMAND_DESCR("commit",
 					 "Write uncommitted hardfault to /fs/microsd/fault_%i.txt (and rearm, but don't reset)");

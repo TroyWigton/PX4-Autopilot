@@ -87,9 +87,17 @@ private:
 	bool testAsyncMutipleClients();
 	bool testAsyncWriteReadAllItemsMaxSize();
 	bool testAsyncClearAll();
+	bool testAsyncAbortAndReissue();
 
 	//Cache
 	bool testCache();
+	bool testCacheUpdateCachedItem();
+	bool testCacheZeroSize();
+	bool testCacheResizeToZero();
+	bool testCacheResizeShrink();
+
+	// Helper: process cache until it has no more items to load (or the timeout hits).
+	bool processCacheUntilLoaded(DatamanCache &cache, hrt_abstime timeout);
 
 	//This will reset the items but it will not restore the compact key.
 	bool testResetItems();
@@ -102,6 +110,7 @@ private:
 	DatamanClient _dataman_client_thread3{};
 
 	DatamanCache _dataman_cache{"test_dm_cache_miss", 10};
+	DatamanCache _zero_dataman_cache{"test_dm_cache_zero", 0};
 
 	static void *testAsyncThread(void *arg);
 
@@ -135,32 +144,16 @@ DatamanTest::DatamanTest()
 }
 
 bool
-DatamanTest::testSyncReadInvalidItem()
-{
-
-	bool success = _dataman_client1.readSync(DM_KEY_NUM_KEYS, 0, _buffer_read, 2);
-	return !success;
-}
-
-bool
-DatamanTest::testSyncWriteInvalidItem()
-{
-	bool success = _dataman_client1.writeSync(DM_KEY_NUM_KEYS, 0, _buffer_write, 2);
-	return !success;
-}
-
-
-bool
 DatamanTest::testSyncReadInvalidIndex()
 {
-	bool success = _dataman_client1.readSync(DM_KEY_SAFE_POINTS, DM_KEY_SAFE_POINTS_MAX, _buffer_read, 2);
+	bool success = _dataman_client1.readSync(DM_KEY_SAFE_POINTS_0, DM_KEY_SAFE_POINTS_MAX, _buffer_read, 2);
 	return !success;
 }
 
 bool
 DatamanTest::testSyncWriteInvalidIndex()
 {
-	bool success = _dataman_client1.writeSync(DM_KEY_SAFE_POINTS, DM_KEY_SAFE_POINTS_MAX, _buffer_write, 2);
+	bool success = _dataman_client1.writeSync(DM_KEY_SAFE_POINTS_0, DM_KEY_SAFE_POINTS_MAX, _buffer_write, 2);
 	return !success;
 }
 
@@ -238,7 +231,7 @@ DatamanTest::testSyncWriteReadAllItemsMaxSize()
 	bool success = false;
 
 	// Iterate all items
-	for (uint32_t item = DM_KEY_SAFE_POINTS; item < DM_KEY_NUM_KEYS; ++item) {
+	for (uint32_t item = DM_KEY_SAFE_POINTS_0; item < DM_KEY_NUM_KEYS; ++item) {
 
 		// writeSync
 		for (uint32_t index = 0U; index < _max_index[item]; ++index) {
@@ -289,7 +282,7 @@ DatamanTest::testSyncClearAll()
 	bool success = false;
 
 	// Iterate all items
-	for (uint32_t item = DM_KEY_SAFE_POINTS; item < DM_KEY_NUM_KEYS; ++item) {
+	for (uint32_t item = DM_KEY_SAFE_POINTS_0; item < DM_KEY_NUM_KEYS; ++item) {
 
 		success = _dataman_client1.clearSync((dm_item_t)item);
 
@@ -300,118 +293,6 @@ DatamanTest::testSyncClearAll()
 	}
 
 	return success;
-}
-
-bool
-DatamanTest::testAsyncReadInvalidItem()
-{
-	bool success = true;
-
-	State state = State::Read;
-	hrt_abstime start_time = hrt_absolute_time();
-
-	//While loop represents a task
-	while (state != State::Exit) {
-
-		_dataman_client1.update();
-
-
-		switch (state) {
-
-		case State::Read:
-
-			state = State::ReadWait;
-			success = _dataman_client1.readAsync(DM_KEY_NUM_KEYS, 0, _buffer_read, 2);
-
-			if (!success) {
-				return false;
-			}
-
-			break;
-
-		case State::ReadWait:
-			if (_dataman_client1.lastOperationCompleted(_response_success)) {
-				state = State::OperationCompleted;
-
-				if (!_response_success) {
-					//Test ends here
-					return true;
-				}
-			}
-
-			break;
-
-		default:
-			break;
-
-		}
-
-		if (hrt_elapsed_time(&start_time) > 1_s) {
-			PX4_ERR("Test timeout!");
-			return false;
-		}
-
-		//Simulate rescheduling the task after a 1 ms delay to allow time for the dataman task to operate.
-		px4_usleep(1_ms);
-	}
-
-	return false;
-}
-
-bool
-DatamanTest::testAsyncWriteInvalidItem()
-{
-	bool success = true;
-
-	State state = State::Write;
-	hrt_abstime start_time = hrt_absolute_time();
-
-	//While loop represents a task
-	while (state != State::Exit) {
-
-		_dataman_client1.update();
-
-
-		switch (state) {
-
-		case State::Write:
-
-			state = State::WriteWait;
-			success = _dataman_client1.writeAsync(DM_KEY_NUM_KEYS, 0, _buffer_write, 2);
-
-			if (!success) {
-				return false;
-			}
-
-			break;
-
-		case State::WriteWait:
-			if (_dataman_client1.lastOperationCompleted(_response_success)) {
-				state = State::OperationCompleted;
-
-				if (!_response_success) {
-					//Test ends here
-					return true;
-				}
-			}
-
-			break;
-
-		default:
-			break;
-
-		}
-
-		if (hrt_elapsed_time(&start_time) > 1_s) {
-			PX4_ERR("Test timeout!");
-			return false;
-		}
-
-		//Simulate rescheduling the task after a 1 ms delay to allow time for the dataman task to operate.
-		px4_usleep(1_ms);
-	}
-
-	return false;
 }
 
 bool
@@ -433,7 +314,7 @@ DatamanTest::testAsyncReadInvalidIndex()
 		case State::Read:
 
 			state = State::ReadWait;
-			success = _dataman_client1.readAsync(DM_KEY_SAFE_POINTS, DM_KEY_SAFE_POINTS_MAX, _buffer_read, 2);
+			success = _dataman_client1.readAsync(DM_KEY_SAFE_POINTS_0, DM_KEY_SAFE_POINTS_MAX, _buffer_read, 2);
 
 			if (!success) {
 				return false;
@@ -489,7 +370,7 @@ DatamanTest::testAsyncWriteInvalidIndex()
 		case State::Write:
 
 			state = State::WriteWait;
-			success = _dataman_client1.writeAsync(DM_KEY_SAFE_POINTS, DM_KEY_SAFE_POINTS_MAX, _buffer_write, 2);
+			success = _dataman_client1.writeAsync(DM_KEY_SAFE_POINTS_0, DM_KEY_SAFE_POINTS_MAX, _buffer_write, 2);
 
 			if (!success) {
 				return false;
@@ -529,7 +410,7 @@ DatamanTest::testAsyncWriteInvalidIndex()
 bool
 DatamanTest::testAsyncReadBufferOverflow()
 {
-	bool success = _dataman_client1.readAsync(DM_KEY_SAFE_POINTS, DM_KEY_SAFE_POINTS_MAX, _buffer_read, OVERFLOW_LENGTH);
+	bool success = _dataman_client1.readAsync(DM_KEY_SAFE_POINTS_0, DM_KEY_SAFE_POINTS_MAX, _buffer_read, OVERFLOW_LENGTH);
 
 	return !success;
 }
@@ -537,7 +418,8 @@ DatamanTest::testAsyncReadBufferOverflow()
 bool
 DatamanTest::testAsyncWriteBufferOverflow()
 {
-	bool success = _dataman_client1.writeAsync(DM_KEY_SAFE_POINTS, DM_KEY_SAFE_POINTS_MAX, _buffer_write, OVERFLOW_LENGTH);
+	bool success = _dataman_client1.writeAsync(DM_KEY_SAFE_POINTS_0, DM_KEY_SAFE_POINTS_MAX, _buffer_write,
+			OVERFLOW_LENGTH);
 
 	return !success;
 }
@@ -715,7 +597,7 @@ DatamanTest::testAsyncWriteReadAllItemsMaxSize()
 	bool success = false;
 	State state = State::Write;
 
-	uint32_t item = DM_KEY_SAFE_POINTS;
+	uint32_t item = DM_KEY_SAFE_POINTS_0;
 	uint32_t index = 0U;
 
 	hrt_abstime start_time = hrt_absolute_time();
@@ -828,7 +710,7 @@ DatamanTest::testAsyncClearAll()
 
 	State state = State::Clear;
 	hrt_abstime start_time = hrt_absolute_time();
-	uint32_t item = DM_KEY_SAFE_POINTS;
+	uint32_t item = DM_KEY_SAFE_POINTS_0;
 
 	//While loop represents a task
 	while (state != State::Exit) {
@@ -884,6 +766,109 @@ DatamanTest::testAsyncClearAll()
 
 		//Simulate rescheduling the task after a 1 ms delay to allow time for the dataman task to operate.
 		px4_usleep(1_ms);
+	}
+
+	return true;
+}
+
+bool
+DatamanTest::testAsyncAbortAndReissue()
+{
+	// When an async operation is abandoned without its response being consumed,
+	// the next async request must drain that stale reply (DatamanClient::clearPendingResponse)
+	// and still return current data.
+	const dm_item_t item = DM_KEY_WAYPOINTS_OFFBOARD_0;
+	const uint32_t length = g_per_item_size[item];
+	const uint32_t stale_index = 7;
+	const uint8_t stale_value = 0xC3;
+	const uint32_t new_index = 8;
+	const uint8_t new_value = 0xAA;
+
+	memset(_buffer_write, stale_value, sizeof(_buffer_write));
+
+	if (!_dataman_client1.writeSync(item, stale_index, _buffer_write, length)) {
+		PX4_ERR("stale seed writeSync failed");
+		return false;
+	}
+
+	memset(_buffer_write, new_value, sizeof(_buffer_write));
+
+	if (!_dataman_client1.writeSync(item, new_index, _buffer_write, length)) {
+		PX4_ERR("new seed writeSync failed");
+		return false;
+	}
+
+	// Start an async read but never call update():
+	// this leaves a reply queued on the response topic.
+	uint8_t scratch[DM_MAX_DATA_SIZE] = {};
+
+	if (!_dataman_client1.readAsync(item, stale_index, scratch, length)) {
+		PX4_ERR("first readAsync failed");
+		return false;
+	}
+
+	// Give the dataman task time to answer while we deliberately skip update().
+	px4_usleep(100_ms);
+
+	// Abandon the operation. The queued reply is now stale.
+	_dataman_client1.abortCurrentOperation();
+
+	// A fresh async read must drain the stale reply and return the new request's value.
+	memset(_buffer_read, 0, sizeof(_buffer_read));
+
+	if (!_dataman_client1.readAsync(item, new_index, _buffer_read, length)) {
+		PX4_ERR("second readAsync failed");
+		return false;
+	}
+
+	bool completed = false;
+	hrt_abstime start_time = hrt_absolute_time();
+
+	while (!completed) {
+
+		_dataman_client1.update();
+
+		if (_dataman_client1.lastOperationCompleted(_response_success)) {
+			completed = true;
+		}
+
+		if (hrt_elapsed_time(&start_time) > 1_s) {
+			PX4_ERR("Test timeout!");
+			return false;
+		}
+
+		px4_usleep(1_ms);
+	}
+
+	if (!_response_success) {
+		PX4_ERR("reissued read did not complete successfully");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < length; ++i) {
+		if (_buffer_read[i] != new_value) {
+			PX4_ERR("reissued read returned wrong data at %" PRIu32, i);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool
+DatamanTest::processCacheUntilLoaded(DatamanCache &cache, hrt_abstime timeout)
+{
+	hrt_abstime start_time = hrt_absolute_time();
+
+	while (cache.isLoading()) {
+
+		px4_usleep(1_ms);
+		cache.update();
+
+		if (hrt_elapsed_time(&start_time) > timeout) {
+			PX4_ERR("cache load timeout");
+			return false;
+		}
 	}
 
 	return true;
@@ -1070,13 +1055,335 @@ DatamanTest::testCache()
 }
 
 bool
+DatamanTest::testCacheUpdateCachedItem()
+{
+	DatamanCache &cache = _dataman_cache;
+	const dm_item_t item = DM_KEY_SAFE_POINTS_0;
+	const uint32_t length = g_per_item_size[item];
+	cache.invalidate();
+	cache.resize(2);
+
+	if (cache.size() != 2) {
+		return false;
+	}
+
+	memset(_buffer_write, 0x11, sizeof(_buffer_write));
+
+	if (!cache.client().writeSync(item, 0, _buffer_write, length)) {
+		return false;
+	}
+
+	// No slot for the item yet: nothing to patch.
+	memset(_buffer_write, 0x22, sizeof(_buffer_write));
+
+	if (cache.updateCachedItem(item, 0, _buffer_write, length)) {
+		return false;
+	}
+
+	// A queued-but-unread slot is skipped: the in-flight read fetches the authoritative data.
+	if (!cache.load(item, 0) || cache.updateCachedItem(item, 0, _buffer_write, length)) {
+		return false;
+	}
+
+	if (!processCacheUntilLoaded(cache, 2_s)) {
+		return false;
+	}
+
+	// Oversized lengths and null buffers are rejected.
+	if (cache.updateCachedItem(item, 0, _buffer_write, length + 1)
+	    || cache.updateCachedItem(item, 0, nullptr, length)) {
+		return false;
+	}
+
+	// A received slot is patched in place and served on the next cache-only lookup.
+	memset(_buffer_write, 0x33, sizeof(_buffer_write));
+
+	if (!cache.updateCachedItem(item, 0, _buffer_write, length)
+	    || !cache.loadWait(item, 0, _buffer_read, length, 0)
+	    || memcmp(_buffer_read, _buffer_write, length) != 0) {
+		return false;
+	}
+
+	// Unknown index: no slot matches.
+	if (cache.updateCachedItem(item, 1, _buffer_write, length)) {
+		return false;
+	}
+
+	// Invalidated slots are skipped even though the stale key still matches.
+	cache.invalidate();
+	return !cache.updateCachedItem(item, 0, _buffer_write, length);
+}
+
+bool
+DatamanTest::testCacheZeroSize()
+{
+	// A cache created with zero items must not allocate storage and must remain
+	// safe to use: no division-by-zero, no out-of-bounds access, and the
+	// underlying DatamanClient must stay functional.
+	const dm_item_t item = DM_KEY_WAYPOINTS_OFFBOARD_0;
+	const uint32_t length = g_per_item_size[item];
+
+	DatamanCache &zero_cache = _zero_dataman_cache;
+
+	if (zero_cache.size() != 0) {
+		PX4_ERR("zero-size cache reported size %d", zero_cache.size());
+		return false;
+	}
+
+	// Nothing can be queued for caching.
+	if (zero_cache.load(item, 0)) {
+		PX4_ERR("load() unexpectedly succeeded on zero-size cache");
+		return false;
+	}
+
+	if (zero_cache.isLoading()) {
+		PX4_ERR("zero-size cache reports loading");
+		return false;
+	}
+
+	if (zero_cache.updateCachedItem(item, 0, _buffer_write, length)) {
+		PX4_ERR("updateCachedItem unexpectedly succeeded on zero-size cache");
+		return false;
+	}
+
+	// These must not divide by zero or read out of bounds.
+	zero_cache.update();
+	zero_cache.invalidate();
+
+	// Nothing is cached and there is no fallback without a timeout.
+	if (zero_cache.loadWait(item, 0, _buffer_read, length)) {
+		PX4_ERR("loadWait unexpectedly succeeded on zero-size cache");
+		return false;
+	}
+
+	// The client behind the cache is still usable directly.
+	memset(_buffer_write, 0x5A, sizeof(_buffer_write));
+
+	if (!zero_cache.client().writeSync(item, 0, _buffer_write, length)) {
+		PX4_ERR("writeSync through zero-size cache client failed");
+		return false;
+	}
+
+	if (!zero_cache.client().readSync(item, 0, _buffer_read, length)) {
+		PX4_ERR("readSync through zero-size cache client failed");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < length; ++i) {
+		if (_buffer_read[i] != 0x5A) {
+			PX4_ERR("readSync through zero-size cache client returned wrong data");
+			return false;
+		}
+	}
+
+	memset(_buffer_read, 0, sizeof(_buffer_read));
+
+	if (!zero_cache.loadWait(item, 0, _buffer_read, length, 100_ms)) {
+		PX4_ERR("loadWait read-through on zero-size cache failed");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < length; ++i) {
+		if (_buffer_read[i] != 0x5A) {
+			PX4_ERR("loadWait read-through on zero-size cache returned wrong data");
+			return false;
+		}
+	}
+
+	if (zero_cache.loadWait(item, 0, _buffer_read, length)) {
+		PX4_ERR("loadWait unexpectedly cached read-through data on zero-size cache");
+		return false;
+	}
+
+	return true;
+}
+
+bool
+DatamanTest::testCacheResizeToZero()
+{
+	// Shrinking a cache to zero must free its storage,
+	// reset variables and abort any client request.
+	const dm_item_t item = DM_KEY_WAYPOINTS_OFFBOARD_0;
+	const uint32_t length = g_per_item_size[item];
+
+	DatamanCache &cache = _dataman_cache;
+	cache.invalidate();
+	cache.resize(5);
+
+	// Queue three items so an item counter exists when we shrink.
+	for (uint32_t index = 0; index < 3; ++index) {
+		memset(_buffer_write, static_cast<uint8_t>(0x40 + index), sizeof(_buffer_write));
+
+		if (!cache.client().writeSync(item, index, _buffer_write, length)) {
+			PX4_ERR("writeSync failed at index %" PRIu32, index);
+			return false;
+		}
+
+		if (!cache.load(item, index)) {
+			PX4_ERR("load failed at index %" PRIu32, index);
+			return false;
+		}
+	}
+
+	if (!cache.isLoading()) {
+		PX4_ERR("cache should be loading");
+		return false;
+	}
+
+	// Start a request so the client holds a buffer pointing into
+	// the storage that resize(0) is about to free.
+	cache.update();
+
+	cache.resize(0);
+
+	if (cache.size() != 0) {
+		PX4_ERR("resize(0) left size %d", cache.size());
+		return false;
+	}
+
+	if (cache.isLoading()) {
+		PX4_ERR("cache still loading after resize(0)");
+		return false;
+	}
+
+	// Must be safe on a zero-size cache.
+	cache.update();
+	cache.invalidate();
+
+	if (cache.load(item, 0)) {
+		PX4_ERR("load() unexpectedly succeeded after resize(0)");
+		return false;
+	}
+
+	memset(_buffer_read, 0, sizeof(_buffer_read));
+
+	if (!cache.loadWait(item, 0, _buffer_read, length, 100_ms)) {
+		PX4_ERR("loadWait read-through failed after resize(0)");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < length; ++i) {
+		if (_buffer_read[i] != 0x40) {
+			PX4_ERR("loadWait read-through after resize(0) returned wrong data");
+			return false;
+		}
+	}
+
+	// Growing the cache again must restore normal caching behaviour.
+	cache.resize(3);
+
+	if (cache.size() != 3) {
+		PX4_ERR("resize(3) reported size %d", cache.size());
+		return false;
+	}
+
+	for (uint32_t index = 0; index < 3; ++index) {
+		if (!cache.load(item, index)) {
+			PX4_ERR("load failed after regrow at index %" PRIu32, index);
+			return false;
+		}
+	}
+
+	if (!processCacheUntilLoaded(cache, 2_s)) {
+		return false;
+	}
+
+	for (uint32_t index = 0; index < 3; ++index) {
+		if (!cache.loadWait(item, index, _buffer_read, length)) {
+			PX4_ERR("loadWait failed after regrow at index %" PRIu32, index);
+			return false;
+		}
+
+		for (uint32_t i = 0; i < length; ++i) {
+			if (_buffer_read[i] != static_cast<uint8_t>(0x40 + index)) {
+				PX4_ERR("wrong data after regrow at index %" PRIu32, index);
+				return false;
+			}
+		}
+	}
+
+	cache.invalidate();
+	return true;
+}
+
+bool
+DatamanTest::testCacheResizeShrink()
+{
+	// Shrinking a cache below its current internal indices must keep
+	// those indices within the new bounds.
+	const dm_item_t item = DM_KEY_WAYPOINTS_OFFBOARD_0;
+	const uint32_t length = g_per_item_size[item];
+
+	DatamanCache &cache = _dataman_cache;
+	cache.invalidate();
+	cache.resize(10);
+
+	// Load eight items. This advances the internal load index to 8.
+	for (uint32_t index = 0; index < 8; ++index) {
+		memset(_buffer_write, static_cast<uint8_t>(0x80 + index), sizeof(_buffer_write));
+
+		if (!cache.client().writeSync(item, index, _buffer_write, length)) {
+			PX4_ERR("writeSync failed at index %" PRIu32, index);
+			return false;
+		}
+
+		if (!cache.load(item, index)) {
+			PX4_ERR("load failed at index %" PRIu32, index);
+			return false;
+		}
+	}
+
+	if (!processCacheUntilLoaded(cache, 2_s)) {
+		return false;
+	}
+
+	// Shrink below the current load index.
+	cache.resize(3);
+
+	if (cache.size() != 3) {
+		PX4_ERR("resize(3) reported size %d", cache.size());
+		return false;
+	}
+
+	// Pull in an index that is no longer cached.
+	const uint32_t reload_index = 5;
+
+	if (!cache.load(item, reload_index)) {
+		PX4_ERR("load failed after shrink");
+		return false;
+	}
+
+	cache.update();
+
+	// Use a timeout so the value is fetched even if the cache has not finished loading it yet.
+	if (!cache.loadWait(item, reload_index, _buffer_read, length, 1_s)) {
+		PX4_ERR("loadWait failed after shrink");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < length; ++i) {
+		if (_buffer_read[i] != static_cast<uint8_t>(0x80 + reload_index)) {
+			PX4_ERR("wrong data after shrink");
+			return false;
+		}
+	}
+
+	if (!processCacheUntilLoaded(cache, 2_s)) {
+		return false;
+	}
+
+	cache.invalidate();
+	return true;
+}
+
+bool
 DatamanTest::testResetItems()
 {
 	bool success = false;
 
 	mission_s mission{};
 	mission.timestamp = hrt_absolute_time();
-	mission.dataman_id = DM_KEY_WAYPOINTS_OFFBOARD_0;
+	mission.mission_dataman_id = DM_KEY_WAYPOINTS_OFFBOARD_0;
 	mission.count = 0;
 	mission.current_seq = 0;
 
@@ -1096,21 +1403,21 @@ DatamanTest::testResetItems()
 
 	mission_stats_entry_s stats;
 	stats.num_items = 0;
-	stats.update_counter = 1;
+	stats.opaque_id = 0;
 
-	success = _dataman_client1.writeSync(DM_KEY_FENCE_POINTS, 0, reinterpret_cast<uint8_t *>(&stats),
+	success = _dataman_client1.writeSync(DM_KEY_FENCE_POINTS_STATE, 0, reinterpret_cast<uint8_t *>(&stats),
 					     sizeof(mission_stats_entry_s));
 
 	if (!success) {
-		PX4_ERR("failed to reset DM_KEY_FENCE_POINTS");
+		PX4_ERR("failed to reset DM_KEY_FENCE_POINTS_STATE");
 		return false;
 	}
 
-	success = _dataman_client1.writeSync(DM_KEY_SAFE_POINTS, 0, reinterpret_cast<uint8_t *>(&stats),
+	success = _dataman_client1.writeSync(DM_KEY_SAFE_POINTS_STATE, 0, reinterpret_cast<uint8_t *>(&stats),
 					     sizeof(mission_stats_entry_s));
 
 	if (!success) {
-		PX4_ERR("failed to reset DM_KEY_SAFE_POINTS");
+		PX4_ERR("failed to reset DM_KEY_SAFE_POINTS_STATE");
 		return false;
 	}
 
@@ -1119,8 +1426,6 @@ DatamanTest::testResetItems()
 
 bool DatamanTest::run_tests()
 {
-	ut_run_test(testSyncReadInvalidItem);
-	ut_run_test(testSyncWriteInvalidItem);
 	ut_run_test(testSyncReadInvalidIndex);
 	ut_run_test(testSyncWriteInvalidIndex);
 	ut_run_test(testSyncReadBufferOverflow);
@@ -1129,8 +1434,6 @@ bool DatamanTest::run_tests()
 	ut_run_test(testSyncWriteReadAllItemsMaxSize);
 	ut_run_test(testSyncClearAll);
 
-	ut_run_test(testAsyncReadInvalidItem);
-	ut_run_test(testAsyncWriteInvalidItem);
 	ut_run_test(testAsyncReadInvalidIndex);
 	ut_run_test(testAsyncWriteInvalidIndex);
 	ut_run_test(testAsyncReadBufferOverflow);
@@ -1138,8 +1441,13 @@ bool DatamanTest::run_tests()
 	ut_run_test(testAsyncMutipleClients);
 	ut_run_test(testAsyncWriteReadAllItemsMaxSize);
 	ut_run_test(testAsyncClearAll);
+	ut_run_test(testAsyncAbortAndReissue);
 
 	ut_run_test(testCache);
+	ut_run_test(testCacheUpdateCachedItem);
+	ut_run_test(testCacheZeroSize);
+	ut_run_test(testCacheResizeToZero);
+	ut_run_test(testCacheResizeShrink);
 
 	ut_run_test(testResetItems);
 

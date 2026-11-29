@@ -1,6 +1,6 @@
 ############################################################################
 #
-#   Copyright (c) 2022 PX4 Development Team. All rights reserved.
+#   Copyright (c) 2025 PX4 Development Team. All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
 # modification, are permitted provided that the following conditions
@@ -31,27 +31,28 @@
 #
 ############################################################################
 
-# Find the gz_Transport library
-# First look for GZ Harmonic libraries
-find_package(gz-transport NAMES gz-transport13)
-
-# If Harmonic not found, look for GZ Garden libraries
-if(NOT gz-transport_FOUND)
-	find_package(gz-transport NAMES gz-transport12)
+if(NOT DEFINED ENV{GZ_DISTRO} OR NOT "$ENV{GZ_DISTRO}" STREQUAL "harmonic")
+    find_package(gz-transport NAMES gz-transport gz-transport15 gz-transport14 gz-transport13)
+else()
+    find_package(gz-transport NAMES gz-transport13)
 endif()
 
-if(gz-transport_FOUND)
+file(GLOB gz_airframes ${PX4_SOURCE_DIR}/ROMFS/px4fmu_common/init.d-posix/airframes/*_gz_*)
 
-	add_compile_options(-frtti -fexceptions)
-
-	set(GZ_TRANSPORT_VER ${gz-transport_VERSION_MAJOR})
-
-	if(GZ_TRANSPORT_VER GREATER_EQUAL 12)
-		set(GZ_TRANSPORT_LIB gz-transport${GZ_TRANSPORT_VER}::core)
-	else()
-		set(GZ_TRANSPORT_LIB ignition-transport${GZ_TRANSPORT_VER}::core)
+if (gz-transport_FOUND)
+	# gcc-15 spurious -Wmaybe-uninitialized in gz-transport15 FullyQualifiedTopic, will probably be fixed by gazebo in the future
+	if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15
+		AND gz-transport_VERSION VERSION_GREATER_EQUAL 15)
+		add_compile_options(-Wno-error=maybe-uninitialized)
 	endif()
+	px4_add_git_submodule(TARGET git_gz PATH "${PX4_SOURCE_DIR}/Tools/simulation/gz")
 
+	file(GLOB gz_worlds ${PX4_SOURCE_DIR}/Tools/simulation/gz/worlds/*.sdf)
+    if (gz-transport_VERSION VERSION_LESS "15")
+        set(GZ_TRANSPORT_TARGET "gz-transport${gz-transport_VERSION_MAJOR}::core")
+    else()
+        set(GZ_TRANSPORT_TARGET "gz-transport::core")
+    endif()
 	px4_add_module(
 		MODULE modules__simulation__gz_bridge
 		MAIN gz_bridge
@@ -64,101 +65,115 @@ if(gz-transport_FOUND)
 			GZMixingInterfaceESC.hpp
 			GZMixingInterfaceServo.cpp
 			GZMixingInterfaceServo.hpp
+			GZMixingInterfaceWheel.cpp
+			GZMixingInterfaceWheel.hpp
+			GZGimbal.cpp
+			GZGimbal.hpp
 		DEPENDS
+		mathlib
+			drivers_accelerometer
+			drivers_gyroscope
+			drivers_magnetometer
+			drivers_rangefinder
+			drivers_barometer
+			failure_injection
 			mixer_module
 			px4_work_queue
-			${GZ_TRANSPORT_LIB}
+			${GZ_TRANSPORT_TARGET}
 		MODULE_CONFIG
 			module.yaml
+			parameters.yaml
 	)
 
-	file(GLOB gz_models
-		LIST_DIRECTORIES true
-		RELATIVE ${PX4_SOURCE_DIR}/Tools/simulation/gz/models
-		${PX4_SOURCE_DIR}/Tools/simulation/gz/models/*
+    target_include_directories(modules__simulation__gz_bridge
+        PUBLIC
+            ${PX4_GZ_MSGS_BINARY_DIR}
+    )
+
+	target_include_directories(modules__simulation__gz_bridge PUBLIC px4_gz_msgs)
+	target_link_libraries(modules__simulation__gz_bridge PUBLIC px4_gz_msgs)
+
+	px4_add_functional_gtest(
+		SRC GZBridgeTest.cpp
+		LINKLIBS modules__simulation__gz_bridge ${GZ_TRANSPORT_TARGET} geo
 	)
 
-	file(GLOB gz_worlds
-		${PX4_SOURCE_DIR}/Tools/simulation/gz/worlds/*.sdf
+	include(ExternalProject)
+	ExternalProject_Add(gz
+		SOURCE_DIR ${PX4_SOURCE_DIR}/Tools/simulation/gz
+		CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}
+		BINARY_DIR ${PX4_BINARY_DIR}/build_gz
+		INSTALL_COMMAND ""
+		DEPENDS git_gz
+		USES_TERMINAL_CONFIGURE true
+		USES_TERMINAL_BUILD true
+		EXCLUDE_FROM_ALL true
 	)
 
-	# find corresponding airframes
-	file(GLOB gz_airframes
-	     RELATIVE ${PX4_SOURCE_DIR}/ROMFS/px4fmu_common/init.d-posix/airframes
-	     ${PX4_SOURCE_DIR}/ROMFS/px4fmu_common/init.d-posix/airframes/*_gz_*
-	)
-
-	# remove any .post files
+	# Below we setup the build targets for our worlds and models
+	# Syntax: gz_<model_name>_<world_name>
+	# Example: gz_x500_flow_forest
 	foreach(gz_airframe IN LISTS gz_airframes)
-		if(gz_airframe MATCHES ".post")
-			list(REMOVE_ITEM gz_airframes ${gz_airframe})
-		endif()
-	endforeach()
-	list(REMOVE_DUPLICATES gz_airframes)
-
-	foreach(gz_airframe IN LISTS gz_airframes)
-		set(model_only)
-		string(REGEX REPLACE ".*_gz_" "" model_only ${gz_airframe})
-
-		if(EXISTS "${PX4_SOURCE_DIR}/Tools/simulation/gz/models/${model_only}")
-
-			if((EXISTS "${PX4_SOURCE_DIR}/Tools/simulation/gz/models/${model_only}/model.sdf"))
-				#message(STATUS "Ignition SDF file found for ${model_only}")
-			else()
-				message(WARNING "Ignition no SDF file found for ${model_only}")
-			endif()
-
-		else()
-			message(WARNING "model directory ${PX4_SOURCE_DIR}/Tools/simulation/gz/models/${model_only} not found")
-		endif()
-	endforeach()
-
-	foreach(model ${gz_models})
-
-		# match model to airframe
-		set(airframe_model_only)
-		set(airframe_sys_autostart)
-		set(gz_airframe_found)
-		foreach(gz_airframe IN LISTS gz_airframes)
-
-			string(REGEX REPLACE ".*_gz_" "" airframe_model_only ${gz_airframe})
-			string(REGEX REPLACE "_gz_.*" "" airframe_sys_autostart ${gz_airframe})
-
-			if(model STREQUAL ${airframe_model_only})
-				set(gz_airframe_found ${gz_airframe})
-				break()
-			endif()
-		endforeach()
-
-		if(gz_airframe_found)
-			#message(STATUS "gz model: ${model} (${airframe_model_only}), airframe: ${gz_airframe_found}, SYS_AUTOSTART: ${airframe_sys_autostart}")
-		else()
-			message(WARNING "gz missing model: ${model} (${airframe_model_only}), airframe: ${gz_airframe_found}, SYS_AUTOSTART: ${airframe_sys_autostart}")
-		endif()
+		set(model_name)
+		string(REGEX REPLACE ".*_gz_" "" model_name ${gz_airframe})
 
 		foreach(world ${gz_worlds})
-
 			get_filename_component("world_name" ${world} NAME_WE)
 
 			if(world_name STREQUAL "default")
-				add_custom_target(gz_${model}
-					COMMAND ${CMAKE_COMMAND} -E env PX4_SIM_MODEL=gz_${model} $<TARGET_FILE:px4>
+				add_custom_target(gz_${model_name}
+					COMMAND ${CMAKE_COMMAND} -E env PX4_SIM_MODEL=gz_${model_name} GZ_IP=127.0.0.1 $<TARGET_FILE:px4>
 					WORKING_DIRECTORY ${SITL_WORKING_DIR}
 					USES_TERMINAL
-					DEPENDS px4
+					DEPENDS px4 px4_gz_plugins
 				)
 			else()
-				add_custom_target(gz_${model}_${world_name}
-					COMMAND ${CMAKE_COMMAND} -E env PX4_SIM_MODEL=gz_${model} PX4_GZ_WORLD=${world_name} $<TARGET_FILE:px4>
+				add_custom_target(gz_${model_name}_${world_name}
+					COMMAND ${CMAKE_COMMAND} -E env PX4_SIM_MODEL=gz_${model_name} PX4_GZ_WORLD=${world_name} GZ_IP=127.0.0.1 $<TARGET_FILE:px4>
 					WORKING_DIRECTORY ${SITL_WORKING_DIR}
 					USES_TERMINAL
-					DEPENDS px4
+					DEPENDS px4 px4_gz_plugins
 				)
 			endif()
 		endforeach()
 	endforeach()
 
-	# PX4_GZ_MODELS, PX4_GZ_WORLDS, GZ_SIM_RESOURCE_PATH
-	configure_file(gz_env.sh.in ${PX4_BINARY_DIR}/rootfs/gz_env.sh)
+	# Setup the environment variables: PX4_GZ_MODELS, PX4_GZ_WORLDS, GZ_SIM_RESOURCE_PATH
+	# @ONLY disables ${VAR} substitution so that shell $VAR references in the
+	# template are passed through untouched.
+	configure_file(gz_env.sh.in ${PX4_BINARY_DIR}/gz_env.sh @ONLY)
 
+else()
+	# Fallback targets with helpful error messages when Gazebo deps are missing.
+	# gz_worlds may be empty here since the worlds submodule isn't cloned in this branch.
+
+	file(GLOB gz_worlds ${PX4_SOURCE_DIR}/Tools/simulation/gz/worlds/*.sdf)
+	file(GLOB gz_airframes ${PX4_SOURCE_DIR}/ROMFS/px4fmu_common/init.d-posix/airframes/*_gz_*)
+
+	foreach(gz_airframe IN LISTS gz_airframes)
+		set(model_name)
+		string(REGEX REPLACE ".*_gz_" "" model_name ${gz_airframe})
+
+		add_custom_target(gz_${model_name}
+			COMMAND ${CMAKE_COMMAND} -E echo "ERROR: Gazebo simulation dependencies not found!"
+			COMMAND ${CMAKE_COMMAND} -E echo "  - For installation instructions, see: https://gazebosim.org/docs/harmonic/install_ubuntu/"
+			COMMAND ${CMAKE_COMMAND} -E false
+			VERBATIM
+		)
+
+		foreach(world ${gz_worlds})
+			get_filename_component("world_name" ${world} NAME_WE)
+
+			if(NOT world_name STREQUAL "default")
+				add_custom_target(gz_${model_name}_${world_name}
+					COMMAND ${CMAKE_COMMAND} -E echo "ERROR: Gazebo simulation dependencies not found!"
+					COMMAND ${CMAKE_COMMAND} -E echo "  - For installation instructions, see: https://gazebosim.org/docs/harmonic/install_ubuntu/"
+					COMMAND ${CMAKE_COMMAND} -E false
+					VERBATIM
+				)
+			endif()
+		endforeach()
+	endforeach()
+
+	message(STATUS "Gazebo simulation bridge module disabled: missing dependencies")
 endif()

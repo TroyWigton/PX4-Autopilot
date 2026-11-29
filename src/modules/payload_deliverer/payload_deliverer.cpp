@@ -32,6 +32,8 @@
  ****************************************************************************/
 #include "payload_deliverer.h"
 
+ModuleBase::Descriptor PayloadDeliverer::desc{task_spawn, custom_command, print_usage};
+
 PayloadDeliverer::PayloadDeliverer()
 	: ModuleParams(nullptr),
 	  ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::lp_default)
@@ -40,6 +42,8 @@ PayloadDeliverer::PayloadDeliverer()
 
 bool PayloadDeliverer::init()
 {
+	configure_gripper();
+
 	ScheduleOnInterval(100_ms);
 
 	if (!_vehicle_command_sub.registerCallback()) {
@@ -47,18 +51,17 @@ bool PayloadDeliverer::init()
 		return false;
 	}
 
-	configure_gripper();
 	return true;
 }
 
 void PayloadDeliverer::configure_gripper()
 {
 	// If gripper instance is invalid, and user enabled the gripper, try initializing it
-	if (!_gripper.is_valid() && _param_gripper_enable.get()) {
+	if (!_gripper.is_valid()) {
 		GripperConfig config{};
-		config.type = (GripperConfig::GripperType)_param_gripper_type.get();
+		config.type = (GripperConfig::GripperType)_param_pd_gripper_type.get();
 		config.sensor = GripperConfig::GripperSensorType::NONE; // Feedback sensor isn't supported for now
-		config.timeout_us = hrt_abstime(_param_gripper_timeout_s.get() * 1000000ULL);
+		config.timeout_us = hrt_abstime(_param_pd_gripper_to.get() * 1000000ULL);
 		_gripper.init(config);
 
 		if (!_gripper.is_valid()) {
@@ -93,7 +96,7 @@ void PayloadDeliverer::Run()
 	if (should_exit()) {
 		ScheduleClear();
 		_vehicle_command_sub.unregisterCallback();
-		exit_and_cleanup();
+		exit_and_cleanup(desc);
 		return;
 	}
 
@@ -236,7 +239,7 @@ void PayloadDeliverer::handle_vehicle_command(const hrt_abstime &now,  const veh
 
 bool PayloadDeliverer::send_gripper_vehicle_command(const int32_t gripper_action)
 {
-	vehicle_command_s vcmd;
+	vehicle_command_s vcmd{};
 	vcmd.timestamp = hrt_absolute_time();
 	vcmd.command = vehicle_command_s::VEHICLE_CMD_DO_GRIPPER;
 	vcmd.param2 = gripper_action;
@@ -245,7 +248,7 @@ bool PayloadDeliverer::send_gripper_vehicle_command(const int32_t gripper_action
 }
 
 bool PayloadDeliverer::send_gripper_vehicle_command_ack(const hrt_abstime now, const uint8_t command_result,
-		const uint8_t target_system, const uint8_t target_component)
+		const uint32_t target_system, const uint8_t target_component)
 {
 	vehicle_command_ack_s vcmd_ack{};
 	vcmd_ack.timestamp = now;
@@ -317,15 +320,15 @@ int PayloadDeliverer::custom_command(int argc, char *argv[])
 	if (argc >= 1) {
 		// Tests the basic payload open / close ability
 		if (strcmp(argv[0], "gripper_test") == 0) {
-			get_instance()->gripper_test();
+			get_instance<PayloadDeliverer>(desc)->gripper_test();
 			return 0;
 
 		} else if (strcmp(argv[0], "gripper_open") == 0) {
-			get_instance()->gripper_open();
+			get_instance<PayloadDeliverer>(desc)->gripper_open();
 			return 0;
 
 		} else if (strcmp(argv[0], "gripper_close") == 0) {
-			get_instance()->gripper_close();
+			get_instance<PayloadDeliverer>(desc)->gripper_close();
 			return 0;
 		}
 	}
@@ -362,8 +365,8 @@ int PayloadDeliverer::task_spawn(int argc, char *argv[])
 	PayloadDeliverer *instance = new PayloadDeliverer();
 
 	if (instance) {
-		_object.store(instance);
-		_task_id = task_id_is_work_queue;
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
 
 		if (instance->init()) {
 			return PX4_OK;
@@ -375,13 +378,13 @@ int PayloadDeliverer::task_spawn(int argc, char *argv[])
 
 	// Cleanup instance in memory and mark this module as invalid to run
 	delete instance;
-	_object.store(nullptr);
-	_task_id = -1;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
 
 	return PX4_ERROR;
 }
 
 int payload_deliverer_main(int argc, char *argv[])
 {
-	return PayloadDeliverer::main(argc, argv);
+	return ModuleBase::main(PayloadDeliverer::desc, argc, argv);
 }

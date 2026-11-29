@@ -34,6 +34,7 @@
 #ifndef CONSTRAINED_FLASH
 
 #include "ModeManagement.hpp"
+#include "ModeUtil/setpoint_types.hpp"
 
 #include <px4_platform_common/events.h>
 
@@ -81,6 +82,16 @@ void ModeExecutors::printStatus(int executor_in_charge) const
 	}
 }
 
+Modes::Modes()
+{
+	char hash_param_name[17];
+
+	for (int i = 0; i < MAX_NUM; i++) {
+		snprintf(hash_param_name, sizeof(hash_param_name), "COM_MODE%d_HASH", i);
+		_mode_hash_handles[i] = param_find(hash_param_name);
+	}
+}
+
 bool Modes::hasFreeExternalModes() const
 {
 	for (int i = 0; i < MAX_NUM; ++i) {
@@ -107,9 +118,7 @@ uint8_t Modes::addExternalMode(const Modes::Mode &mode)
 	int matching_idx = -1;
 
 	for (int i = 0; i < MAX_NUM; ++i) {
-		char hash_param_name[20];
-		snprintf(hash_param_name, sizeof(hash_param_name), "COM_MODE%d_HASH", i);
-		const param_t handle = param_find(hash_param_name);
+		const param_t handle = _mode_hash_handles[i];
 		int32_t current_hash{};
 
 		if (handle != PARAM_INVALID && param_get(handle, &current_hash) == 0) {
@@ -164,9 +173,7 @@ uint8_t Modes::addExternalMode(const Modes::Mode &mode)
 
 	if (new_mode_idx != -1 && !_modes[new_mode_idx].valid) {
 		if (need_to_update_param) {
-			char hash_param_name[20];
-			snprintf(hash_param_name, sizeof(hash_param_name), "COM_MODE%d_HASH", new_mode_idx);
-			const param_t handle = param_find(hash_param_name);
+			const param_t handle = _mode_hash_handles[new_mode_idx];
 
 			if (handle != PARAM_INVALID) {
 				param_set_no_notification(handle, &mode_name_hash);
@@ -215,6 +222,33 @@ ModeManagement::ModeManagement(ExternalChecks &external_checks)
 	_external_checks.setExternalNavStates(Modes::FIRST_EXTERNAL_NAV_STATE, Modes::LAST_EXTERNAL_NAV_STATE);
 }
 
+bool ModeManagement::resendIfCachedRequest(const register_ext_component_request_s &request)
+{
+	int8_t nav_mode_id = -1;
+	int arming_check_id = _external_checks.findByRequestId(request.request_id, nav_mode_id);
+
+	if (arming_check_id == -1) { return false; }
+
+	register_ext_component_reply_s reply{};
+	reply.timestamp = hrt_absolute_time();
+	reply.request_id = request.request_id;
+	reply.px4_ros2_api_version = register_ext_component_request_s::LATEST_PX4_ROS2_API_VERSION;
+	static_assert(sizeof(request.name) == sizeof(reply.name), "size mismatch");
+	memcpy(reply.name, request.name, sizeof(reply.name));
+	reply.not_user_selectable = request.not_user_selectable;
+	reply.success = true;
+	reply.mode_id = nav_mode_id;
+	reply.arming_check_id = arming_check_id;
+
+	if (nav_mode_id != -1 && _modes.valid(nav_mode_id)) {
+		reply.mode_executor_id = _modes.mode(nav_mode_id).mode_executor_registration_id;
+	}
+
+	_register_ext_component_reply_pub.publish(reply);
+	PX4_DEBUG("resent reply for request_id %llu", request.request_id);
+	return true;
+}
+
 void ModeManagement::checkNewRegistrations(UpdateRequest &update_request)
 {
 	register_ext_component_request_s request;
@@ -223,6 +257,11 @@ void ModeManagement::checkNewRegistrations(UpdateRequest &update_request)
 	while (!update_request.change_user_intended_nav_state && _register_ext_component_request_sub.update(&request)
 	       && --max_updates >= 0) {
 		request.name[sizeof(request.name) - 1] = '\0';
+
+		if (resendIfCachedRequest(request)) {
+			continue;
+		}
+
 		PX4_DEBUG("got registration request: %s %llu, arming: %i mode: %i executor: %i", request.name, request.request_id,
 			  request.register_arming_check, request.register_mode, request.register_mode_executor);
 		register_ext_component_reply_s reply{};
@@ -232,6 +271,7 @@ void ModeManagement::checkNewRegistrations(UpdateRequest &update_request)
 		static_assert(sizeof(request.name) == sizeof(reply.name), "size mismatch");
 		memcpy(reply.name, request.name, sizeof(request.name));
 		reply.request_id = request.request_id;
+		reply.not_user_selectable = request.not_user_selectable;
 		reply.px4_ros2_api_version = register_ext_component_request_s::LATEST_PX4_ROS2_API_VERSION;
 
 		// validate
@@ -262,6 +302,13 @@ void ModeManagement::checkNewRegistrations(UpdateRequest &update_request)
 					reply.success = false;
 
 				} else if (request.enable_replace_internal_mode) {
+					// The mode to replace is used as a shift amount when building the selectable
+					// mode mask, so it has to be a real navigation state
+					if (request.replace_internal_mode >= vehicle_status_s::NAVIGATION_STATE_MAX) {
+						PX4_ERR("Invalid mode to replace (%i)", request.replace_internal_mode);
+						reply.success = false;
+					}
+
 					// Check if another one already replaces the same mode
 					for (int i = Modes::FIRST_EXTERNAL_NAV_STATE; i <= Modes::LAST_EXTERNAL_NAV_STATE; ++i) {
 						if (_modes.valid(i)) {
@@ -294,6 +341,8 @@ void ModeManagement::checkNewRegistrations(UpdateRequest &update_request)
 						mode.replaces_nav_state = request.replace_internal_mode;
 					}
 
+					mode.request_offboard_setpoints = request.request_offboard_setpoints;
+
 					nav_mode_id = _modes.addExternalMode(mode);
 					reply.mode_id = nav_mode_id;
 				}
@@ -312,7 +361,7 @@ void ModeManagement::checkNewRegistrations(UpdateRequest &update_request)
 
 				if (request.register_arming_check) {
 					int8_t replace_nav_state = request.enable_replace_internal_mode ? request.replace_internal_mode : -1;
-					int registration_id = _external_checks.addRegistration(nav_mode_id, replace_nav_state);
+					int registration_id = _external_checks.addRegistration(nav_mode_id, replace_nav_state, request.request_id);
 
 					if (nav_mode_id != -1) {
 						_modes.mode(nav_mode_id).arming_check_registration_id = registration_id;
@@ -364,17 +413,12 @@ void ModeManagement::checkUnregistrations(uint8_t user_intended_nav_state, Updat
 	}
 }
 
-void ModeManagement::update(bool armed, uint8_t user_intended_nav_state, bool failsafe_action_active,
+void ModeManagement::update(uint8_t vehicle_type, bool is_vtol, bool armed, uint8_t user_intended_nav_state,
 			    UpdateRequest &update_request)
 {
-	_failsafe_action_active = failsafe_action_active;
 	_external_checks.update();
 
-	bool allow_update_while_armed = false;
-#if defined(CONFIG_ARCH_BOARD_PX4_SITL)
-	// For simulation, allow registering modes while armed for developer convenience
-	allow_update_while_armed = true;
-#endif
+	bool allow_update_while_armed = _external_checks.allowUpdateWhileArmed();
 
 	if (armed && !allow_update_while_armed) {
 		// Reject registration requests
@@ -408,12 +452,13 @@ void ModeManagement::update(bool armed, uint8_t user_intended_nav_state, bool fa
 			}
 		}
 
-		// As we're disarmed we can use the user intended mode, as no failsafe will be active
+		// As we're disarmed we can use the user intended mode, as no failsafe will be active.
+		// Note that this might not be true if COM_MODE_ARM_CHK is set
 		checkNewRegistrations(update_request);
 		checkUnregistrations(user_intended_nav_state, update_request);
 	}
 
-	update_request.control_setpoint_update = checkConfigControlSetpointUpdates();
+	update_request.control_setpoint_update = checkConfigControlSetpointUpdates(vehicle_type, is_vtol);
 	checkConfigOverrides();
 }
 
@@ -478,6 +523,29 @@ uint8_t ModeManagement::getReplacedModeIfAny(uint8_t nav_state)
 	return nav_state;
 }
 
+uint8_t ModeManagement::onDisarm(uint8_t stored_nav_state)
+{
+	// Switch to the owned mode if an executor is active
+	uint8_t returned_nav_state = stored_nav_state;
+
+	if (_mode_executors.valid(_mode_executor_in_charge)) {
+		returned_nav_state = _mode_executors.executor(_mode_executor_in_charge).owned_nav_state;
+	}
+
+	// Switch to Hold if the mode is unresponsive
+	if (_modes.valid(returned_nav_state)) {
+		if (_external_checks.isUnresponsive(_modes.mode(returned_nav_state).arming_check_registration_id)) {
+			returned_nav_state = vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER;
+		}
+	}
+
+	// Update _mode_executor_in_charge if needed (in case stored_nav_state belongs to an executor
+	// that is currently not active)
+	onUserIntendedNavStateChange(ModeChangeSource::User, returned_nav_state);
+
+	return returned_nav_state;
+}
+
 void ModeManagement::removeModeExecutor(int mode_executor_id)
 {
 	if (mode_executor_id == -1) {
@@ -500,18 +568,37 @@ int ModeManagement::modeExecutorInCharge() const
 	return _mode_executor_in_charge;
 }
 
-bool ModeManagement::updateControlMode(uint8_t nav_state, vehicle_control_mode_s &control_mode) const
+uint8_t ModeManagement::getNavStateDisplay(uint8_t nav_state) const
 {
-	bool ret = false;
+	const int executor_in_charge = modeExecutorInCharge();
 
-	if (nav_state >= Modes::FIRST_EXTERNAL_NAV_STATE && nav_state <= Modes::LAST_EXTERNAL_NAV_STATE) {
-		if (_modes.valid(nav_state)) {
-			control_mode = _modes.mode(nav_state).config_control_setpoint;
-			ret = true;
+	if (_mode_executors.valid(executor_in_charge)) {
+		return _mode_executors.executor(executor_in_charge).owned_nav_state;
 
-		} else {
-			Modes::Mode::setControlModeDefaults(control_mode);
+	} else {
+		return nav_state;
+	}
+}
+
+mode_util::SetpointType ModeManagement::getSetpointType(uint8_t nav_state)
+{
+	mode_util::SetpointType ret = Modes::Mode::kDefaultSetpointType;
+
+	const bool mode_change = (nav_state != _last_served_nav_state);
+
+	if (mode_change) {
+		if (_modes.valid(_last_served_nav_state)) {
+			// Reset the setpoint type for the deactivated mode
+			Modes::Mode &mode = _modes.mode(_last_served_nav_state);
+			mode.current_setpoint_type = Modes::Mode::kDefaultSetpointType;
 		}
+
+		_last_served_nav_state = nav_state;
+	}
+
+	if (_modes.valid(nav_state)) {
+		const Modes::Mode &mode = _modes.mode(nav_state);
+		ret = mode.current_setpoint_type;
 	}
 
 	return ret;
@@ -544,6 +631,10 @@ void ModeManagement::updateActiveConfigOverrides(uint8_t nav_state, config_overr
 			current_overrides.disable_auto_disarm = true;
 		}
 
+		if (executor_overrides.disable_auto_set_home) {
+			current_overrides.disable_auto_set_home = true;
+		}
+
 		if (executor_overrides.defer_failsafes) {
 			current_overrides.defer_failsafes = true;
 			current_overrides.defer_failsafes_timeout_s = executor_overrides.defer_failsafes_timeout_s;
@@ -561,23 +652,54 @@ void ModeManagement::updateActiveConfigOverrides(uint8_t nav_state, config_overr
 	}
 }
 
-bool ModeManagement::checkConfigControlSetpointUpdates()
+bool ModeManagement::checkConfigControlSetpointUpdates(uint8_t vehicle_type, bool is_vtol)
 {
 	bool had_update = false;
-	vehicle_control_mode_s config_control_setpoint;
+	setpoint_config_s setpoint_config;
 	int max_updates = 5;
 
-	while (_config_control_setpoints_sub.update(&config_control_setpoint) && --max_updates >= 0) {
-		if (_modes.valid(config_control_setpoint.source_id)) {
-			_modes.mode(config_control_setpoint.source_id).config_control_setpoint = config_control_setpoint;
-			had_update = true;
+	while (_setpoint_config_sub.update(&setpoint_config) && --max_updates >= 0) {
+		setpoint_config_reply_s reply{};
+		reply.source_id = setpoint_config.source_id;
+		reply.type = setpoint_config.type;
+
+		if (_modes.valid(setpoint_config.source_id)) {
+			Modes::Mode &mode = _modes.mode(setpoint_config.source_id);
+
+			const auto setpoint_type = static_cast<mode_util::SetpointType>(setpoint_config.type);
+			reply.result = static_cast<uint8_t>(mode_util::isSetpointTypeValid(setpoint_type, vehicle_type, is_vtol));
+
+			if (reply.result == setpoint_config_reply_s::RESULT_SUCCESS) {
+				// Get control mode
+				vehicle_control_mode_s config_control_setpoint{};
+				mode_util::getControlMode(setpoint_type, config_control_setpoint);
+
+				// Set mode requirement flags
+				reply.mode_req_angular_velocity = config_control_setpoint.flag_control_rates_enabled;
+				reply.mode_req_attitude = config_control_setpoint.flag_control_attitude_enabled;
+				reply.mode_req_local_alt = config_control_setpoint.flag_control_altitude_enabled
+							   || config_control_setpoint.flag_control_climb_rate_enabled;
+				reply.mode_req_local_position = config_control_setpoint.flag_control_position_enabled ||
+								config_control_setpoint.flag_control_velocity_enabled;
+
+				if (setpoint_config.should_apply) {
+					mode.current_setpoint_type = setpoint_type;
+					had_update = true;
+				}
+			}
 
 		} else {
 			if (!_invalid_mode_printed) {
-				PX4_ERR("Control sp config request for invalid mode: %i", config_control_setpoint.source_id);
+				PX4_ERR("Setpoint config request for invalid mode: %i", setpoint_config.source_id);
 				_invalid_mode_printed = true;
 			}
+
+			reply.result = setpoint_config_reply_s::RESULT_FAILURE_OTHER;
 		}
+
+		// Return reply
+		reply.timestamp = hrt_absolute_time();
+		_setpoint_config_reply_pub.publish(reply);
 	}
 
 	return had_update;
@@ -607,13 +729,20 @@ void ModeManagement::checkConfigOverrides()
 
 			break;
 		}
+
+		// Publish confirmation
+		override_request.timestamp = hrt_absolute_time();
+		_config_overrides_confirm_pub.publish(override_request);
 	}
 }
 
-void ModeManagement::getModeStatus(uint32_t &valid_nav_state_mask, uint32_t &can_set_nav_state_mask) const
+void ModeManagement::getModeStatus(uint32_t &valid_nav_state_mask, uint32_t &can_set_nav_state_mask,
+				   const failsafe_flags_s &failsafe_flags) const
 {
-	valid_nav_state_mask = mode_util::getValidNavStates();
-	can_set_nav_state_mask = valid_nav_state_mask & ~(1u << vehicle_status_s::NAVIGATION_STATE_TERMINATION);
+	valid_nav_state_mask = mode_util::getValidNavStates(failsafe_flags.mode_not_supported);
+	can_set_nav_state_mask = valid_nav_state_mask
+				 & ~((1u << vehicle_status_s::NAVIGATION_STATE_TERMINATION)
+				     | (1u << vehicle_status_s::NAVIGATION_STATE_DESCEND));
 
 	// Add external modes
 	for (int i = Modes::FIRST_EXTERNAL_NAV_STATE; i <= Modes::LAST_EXTERNAL_NAV_STATE; ++i) {
@@ -634,6 +763,21 @@ void ModeManagement::getModeStatus(uint32_t &valid_nav_state_mask, uint32_t &can
 			valid_nav_state_mask |= 1u << i;
 		}
 	}
+}
+
+bool ModeManagement::currentModeAcceptsOffboardSetpoints(uint8_t nav_state) const
+{
+	// OFFBOARD mode always accepts offboard setpoints
+	if (nav_state == vehicle_status_s::NAVIGATION_STATE_OFFBOARD) {
+		return true;
+	}
+
+	// Check if it's an external mode that requests offboard setpoints
+	if (_modes.valid(nav_state)) {
+		return _modes.mode(nav_state).request_offboard_setpoints;
+	}
+
+	return false;
 }
 
 #endif /* CONSTRAINED_FLASH */

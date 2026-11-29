@@ -109,7 +109,7 @@ px4_add_module(
 	COMPILE_FLAGS
 		#-DCANARD_ASSERT
 		-DUINT32_C\(x\)=__UINT32_C\(x\)
-		-O0
+		${PX4_DEBUG_OPT_LEVEL}
 		${DRIVERS_CYPHAL_OPTIONS}
 	INCLUDES
 		${LIBCANARD_DIR}/libcanard/
@@ -133,10 +133,12 @@ px4_add_module(
 		${LIBCANARD_DIR}/libcanard/canard.h
 	MODULE_CONFIG
 		module.yaml
+		parameters.yaml
 	DEPENDS
 		git_libcanard
 		git_public_regulated_data_types
 		git_legacy_data_types
+		mixer_module
 		version
 		${DPNDS}
 	)
